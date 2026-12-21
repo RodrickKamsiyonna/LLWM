@@ -246,6 +246,11 @@ class ByteConvEncoder(nn.Module):
             x = F.silu(channel_rms_norm(x))
             x = stage["block"](x)
         z = self.out_proj(x).transpose(1, 2).contiguous()  # (B, T, latent_dim)
+        # When SIGReg is disabled (--no-sigreg), nothing else bounds the scale of z,
+        # which causes ||z|| drift -> quadratic MSE & KL explosion. Unit-RMS norm
+        # locks z_std ≈ 1.0 across both training and planning.
+        if not self.config.use_sigreg:
+            z = norm(z)
         return z
 
 

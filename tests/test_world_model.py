@@ -181,9 +181,14 @@ def test_no_sigreg_uses_stopgrad_mse():
     finally:
         handle.remove()
 
-    # With normal recon_weight=1.0, all parameters receive finite gradients
+    # With normal recon_weight=1.0, encoder output is unit-RMS normalized (prevents scale explosion)
+    # and all parameters receive finite gradients
     cfg_full = _tiny_config(use_sigreg=False, sigreg_weight=0.0)
     model_full = _build_model(cfg_full)
+    with torch.no_grad():
+        z_normed = model_full.encode(x).float()
+        rms = z_normed.pow(2).mean(dim=-1).sqrt()
+        assert torch.allclose(rms, torch.ones_like(rms), atol=1e-4), "Expected unit-RMS z when use_sigreg=False"
     loss2, metrics2 = model_full(x)
     assert metrics2["sigreg"].item() == 0.0
     loss2.backward()
