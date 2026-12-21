@@ -208,7 +208,10 @@ class ByteConvEncoder(nn.Module):
     Compresses raw UTF-8 byte sequences into semantic word-level latents via
     causal stacked small-stride 1D convolutions that gradually grow both the
     receptive field and channel width up to the main Transformer width (`n_embd`).
-    Uses fast depthwise-separable causal downsampling + ConvNeXt-style 1D residual blocks.
+
+    Each downsampling stage pairs a strictly-causal Space-to-Depth 1x1 residual
+    shortcut (preserving exact byte-order information and creating a clean gradient
+    highway) with a depthwise-separable causal strided conv + ConvNeXt-style 1D block.
     """
     def __init__(self, config: WorldModelConfig, padded_vocab_size: int):
         super().__init__()
@@ -218,7 +221,7 @@ class ByteConvEncoder(nn.Module):
 
         c0 = self.channels[0]
         self.byte_emb = nn.Embedding(padded_vocab_size, c0)
-        self.stem = CausalConv1d(c0, c0, kernel_size=3, stride=1, bias=False)
+        self.stem = CausalConv1d(c0, c0, kernel_size=3, stride=1, groups=c0, bias=False)
 
         stages = []
         for i, s in enumerate(config.encoder_strides):
@@ -228,12 +231,14 @@ class ByteConvEncoder(nn.Module):
             # Kernel >= 2*s gives smooth overlapping causal windows with exact L // s downsampling
             k = max(3, 2 * s)
             stages.append(nn.ModuleDict({
+                "skip": Conv1d(c_in * s, c_out, kernel_size=1, bias=False),
                 "dw_down": CausalConv1d(c_in, c_in, kernel_size=k, stride=s, groups=c_in, bias=False),
                 "pw_down": Conv1d(c_in, c_out, kernel_size=1, bias=False),
                 "block": CausalConvBlock(c_out, kernel_size=3, expansion=1),
             }))
+        self.enc_strides = tuple(int(s) for s in config.encoder_strides)
         self.stages = nn.ModuleList(stages)
-        # No normalization after out_proj so SIGReg can shape z directly to N(0, I)
+        # No normalization after out_proj when SIGReg is active so SIGReg shapes z to N(0, I)
         self.out_proj = Conv1d(self.channels[-1], config.latent_dim, kernel_size=1, bias=False)
 
     def forward(self, byte_ids: torch.Tensor) -> torch.Tensor:
@@ -247,10 +252,13 @@ class ByteConvEncoder(nn.Module):
         assert L % self.total_stride == 0, f"Byte length {L} must be divisible by total_stride {self.total_stride}"
         x = self.byte_emb(byte_ids).to(COMPUTE_DTYPE)  # (B, L, c_0)
         x = x.transpose(1, 2).contiguous()             # (B, c_0, L)
-        x = F.silu(channel_rms_norm(self.stem(x)))
-        for stage in self.stages:
-            x = stage["pw_down"](stage["dw_down"](x))
-            x = F.silu(channel_rms_norm(x))
+        x = x + F.silu(channel_rms_norm(self.stem(x)))
+        for i, (stage, s) in enumerate(zip(self.stages, self.enc_strides)):
+            c_in = self.channels[i]
+            t_out = x.size(2) // s
+            # Exact causal space-to-depth skip: groups the s bytes belonging to position t_out
+            x_s2d = x.view(B, c_in, t_out, s).permute(0, 1, 3, 2).reshape(B, c_in * s, t_out)
+            x = stage["skip"](x_s2d) + F.silu(channel_rms_norm(stage["pw_down"](stage["dw_down"](x))))
             x = stage["block"](x)
         z = self.out_proj(x).transpose(1, 2).contiguous()  # (B, T, latent_dim)
         # When SIGReg is disabled (--no-sigreg), nothing else bounds the scale of z,
@@ -630,8 +638,8 @@ class ByteConvDecoder(nn.Module):
     """
     Fast causal 1D sub-pixel Conv decoder sitting on top of the predictor.
     Symmetrically narrows channel width from the Transformer width (`n_embd`) down
-    to byte level using pure forward depthwise-separable Conv1d + 1D PixelShuffle
-    (no ConvTranspose1d checkerboard artifacts, fast cuDNN kernels, strictly causal).
+    to byte level using pure forward depthwise-separable Conv1d + causal Depth-to-Space
+    1x1 residual shortcuts (no ConvTranspose1d artifacts, clean gradient highway).
     """
     def __init__(self, config: WorldModelConfig, padded_vocab_size: int):
         super().__init__()
@@ -650,6 +658,7 @@ class ByteConvDecoder(nn.Module):
             c_in = self.channels[i]
             c_out = self.channels[i + 1]
             stages.append(nn.ModuleDict({
+                "skip": Conv1d(c_in, c_out * s, kernel_size=1, bias=False),
                 "dw_up": CausalConv1d(c_in, c_in, kernel_size=3, stride=1, groups=c_in, bias=False),
                 "pw_up": Conv1d(c_in, c_out * s, kernel_size=1, bias=False),
                 "block": CausalConvBlock(c_out, kernel_size=3, expansion=1),
@@ -665,16 +674,14 @@ class ByteConvDecoder(nn.Module):
             logits: Float32 tensor of shape (B, T * total_stride, byte_vocab_size).
         """
         B, T, _ = z_seq.shape
-        x = z_seq.to(COMPUTE_DTYPE).transpose(1, 2).contiguous()  # (B, latent_dim, T)
-        x = F.silu(channel_rms_norm(self.in_proj(x)))
+        x = self.in_proj(z_seq.to(COMPUTE_DTYPE).transpose(1, 2).contiguous())  # (B, c_top, T)
         x = self.in_block(x)
 
         for i, (stage, s) in enumerate(zip(self.stages, self.up_strides)):
             c_out = self.channels[i + 1]
             t_cur = x.size(2)
-            x = stage["pw_up"](stage["dw_up"](x))  # (B, c_out * s, t_cur)
-            x = x.view(B, c_out, s, t_cur).permute(0, 1, 3, 2).reshape(B, c_out, t_cur * s)
-            x = F.silu(channel_rms_norm(x))
+            u = stage["skip"](x) + F.silu(channel_rms_norm(stage["pw_up"](stage["dw_up"](x))))
+            x = u.view(B, c_out, s, t_cur).permute(0, 1, 3, 2).reshape(B, c_out, t_cur * s)
             x = stage["block"](x)
 
         logits = self.byte_head(x).transpose(1, 2).contiguous()   # (B, L, padded_vocab)
@@ -718,8 +725,10 @@ class ByteWorldModel(nn.Module):
         # 1. Encoder
         nn.init.normal_(self.encoder.byte_emb.weight, mean=0.0, std=0.5)
         self._init_conv_module(self.encoder)
+        for stage in self.encoder.stages:
+            nn.init.kaiming_normal_(stage["skip"].weight, nonlinearity="linear")
         # Scale encoder out_proj so initial z has unit-ish variance matching SIGReg target N(0, I)
-        nn.init.normal_(self.encoder.out_proj.weight, mean=0.0, std=self.encoder.channels[-1] ** -0.5)
+        nn.init.normal_(self.encoder.out_proj.weight, mean=0.0, std=(2.0 * self.encoder.channels[-1]) ** -0.5)
 
         # 2. Action Encoder (IDM)
         s_idm = (3.0 ** 0.5) * (self.config.idm_hidden ** -0.5)
@@ -762,6 +771,9 @@ class ByteWorldModel(nn.Module):
 
         # 4. Decoder
         self._init_conv_module(self.decoder)
+        nn.init.kaiming_normal_(self.decoder.in_proj.weight, nonlinearity="linear")
+        for stage in self.decoder.stages:
+            nn.init.kaiming_normal_(stage["skip"].weight, nonlinearity="linear")
         # Non-tiny head init (0.02 vs 0.001) ensures strong byte-CE gradients flow from step 0
         nn.init.normal_(self.decoder.byte_head.weight, mean=0.0, std=0.02)
 
@@ -840,7 +852,7 @@ class ByteWorldModel(nn.Module):
     def setup_optimizer(
         self,
         matrix_lr: float = 0.02,
-        conv_lr: float = 0.003,
+        conv_lr: float = 0.001,
         head_lr: float = 0.004,
         scalar_lr: float = 0.5,
         weight_decay: float = 0.01,
@@ -877,9 +889,9 @@ class ByteWorldModel(nn.Module):
         assert total_grouped == len(list(self.parameters())), "Optimizer parameter grouping mismatch"
 
         param_groups = [
-            dict(kind="adamw", params=encoder_params, lr=conv_lr, betas=(0.9, 0.99), eps=1e-10, weight_decay=0.01),
-            dict(kind="adamw", params=action_params, lr=conv_lr, betas=(0.9, 0.99), eps=1e-10, weight_decay=0.01),
-            dict(kind="adamw", params=decoder_params, lr=conv_lr, betas=(0.9, 0.99), eps=1e-10, weight_decay=0.01),
+            dict(kind="adamw", params=encoder_params, lr=conv_lr * dmodel_lr_scale, betas=(0.9, 0.95), eps=1e-10, weight_decay=0.01),
+            dict(kind="adamw", params=action_params, lr=conv_lr * dmodel_lr_scale, betas=(0.9, 0.95), eps=1e-10, weight_decay=0.01),
+            dict(kind="adamw", params=decoder_params, lr=conv_lr * dmodel_lr_scale, betas=(0.9, 0.95), eps=1e-10, weight_decay=0.01),
             dict(kind="adamw", params=ada_params, lr=head_lr * dmodel_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
             dict(kind="adamw", params=io_params, lr=head_lr * dmodel_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
             dict(kind="adamw", params=resid_params, lr=scalar_lr * 0.01, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.05),

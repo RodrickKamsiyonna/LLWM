@@ -152,7 +152,7 @@ def main():
     parser.add_argument("--device-batch-size", type=int, default=16, help="per-device batch size (sequences)")
     parser.add_argument("--total-batch-size", type=int, default=65536, help="total batch size in word-level steps across all ranks and grad accum")
     parser.add_argument("--matrix-lr", type=float, default=0.02, help="Muon LR for Transformer 2D matrices")
-    parser.add_argument("--conv-lr", type=float, default=0.003, help="AdamW LR for encoder, decoder, and action encoder")
+    parser.add_argument("--conv-lr", type=float, default=0.001, help="AdamW base LR for encoder, decoder, and action encoder (scaled by (n_embd/768)^-0.5)")
     parser.add_argument("--head-lr", type=float, default=0.004, help="AdamW LR for Transformer I/O projections")
     parser.add_argument("--scalar-lr", type=float, default=0.5, help="AdamW LR for residual/x0 scalars")
     parser.add_argument("--weight-decay", type=float, default=0.05, help="cautious weight decay for Muon")
