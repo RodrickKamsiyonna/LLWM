@@ -137,11 +137,13 @@ def main():
     parser.add_argument("--sigreg-slices", type=int, default=1024, help="SIGReg random projection slices (LeJEPA default: 1024)")
     parser.add_argument("--sigreg-knots", type=int, default=17, help="SIGReg Epps-Pulley quadrature knots (LeJEPA default: 17)")
     parser.add_argument("--sigreg-tmax", type=float, default=3.0, help="SIGReg quadrature domain [0, t_max] mirrored to [-t_max, t_max]")
+    parser.add_argument("--sigreg-group-size", type=int, default=256, help="sample group size for Epps-Pulley (LeJEPA B=256 regime)")
     parser.add_argument("--sigreg-slice-chunk", type=int, default=128, help="chunk size over SIGReg slices for bounded VRAM")
     parser.add_argument("--kl-weight", type=float, default=1e-3, help="KL divergence weight on action posterior (default: 1e-3)")
     parser.add_argument("--kl-free-bits", type=float, default=0.1, help="KL free bits per action dimension in nats (default: 0.1)")
     parser.add_argument("--kl-warmup-steps", type=int, default=0, help="linear KL warmup steps (0 = full kl-weight from step 0)")
-    parser.add_argument("--recon-weight", type=float, default=1.0, help="decoder byte cross-entropy loss weight")
+    parser.add_argument("--recon-weight", type=float, default=1.0, help="decoder byte cross-entropy loss weight on predictor outputs")
+    parser.add_argument("--enc-recon-weight", type=float, default=0.5, help="shared-decoder byte CE loss weight directly on encoder latents z")
     parser.add_argument("--recon-trunk-scale", type=float, default=0.05, help="scale of decoder gradient flowing back into predictor/encoder (0 = detached)")
     parser.add_argument("--detach-decoder", action="store_true", help="shorthand for --recon-trunk-scale=0.0")
 
@@ -233,10 +235,12 @@ def main():
         sigreg_num_slices=args.sigreg_slices,
         sigreg_num_knots=args.sigreg_knots,
         sigreg_t_max=args.sigreg_tmax,
+        sigreg_group_size=args.sigreg_group_size,
         sigreg_slice_chunk=args.sigreg_slice_chunk,
         kl_weight=args.kl_weight,
         kl_free_bits=args.kl_free_bits,
         recon_weight=args.recon_weight,
+        enc_recon_weight=args.enc_recon_weight,
         recon_trunk_scale=recon_trunk_scale,
     )
 
@@ -505,8 +509,8 @@ def main():
                 f"mse={accum_metrics['pred_mse']:.4f} | "
                 f"sigreg={accum_metrics['sigreg']:.4f} | "
                 f"kl={accum_metrics['kl_raw']:.3f} | "
-                f"recon={accum_metrics['recon_ce']:.4f} (bpb={accum_metrics['recon_bpb']:.3f}) | "
-                f"z_std={accum_metrics['z_std']:.3f} | "
+                f"recon={accum_metrics['recon_ce']:.4f} (enc={accum_metrics['enc_recon_ce']:.4f}, bpb={accum_metrics['recon_bpb']:.3f}) | "
+                f"z_bt_std={accum_metrics['z_bt_std']:.3f} | "
                 f"dt={dt * 1000:.1f}ms | bytes/s={bytes_per_sec:,} | mfu={mfu:.1f}%"
             )
             wandb_run.log({

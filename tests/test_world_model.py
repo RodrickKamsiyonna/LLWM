@@ -157,12 +157,12 @@ def test_sigreg_prevents_collapse():
 
 def test_no_sigreg_uses_stopgrad_mse():
     torch.manual_seed(8)
-    cfg = _tiny_config(use_sigreg=False, sigreg_weight=0.0, recon_weight=0.0)
+    cfg = _tiny_config(use_sigreg=False, sigreg_weight=0.0, recon_weight=0.0, enc_recon_weight=0.0)
     model = _build_model(cfg)
     x = torch.randint(0, BYTE_VOCAB_SIZE, (2, 10 * cfg.total_stride))
 
-    # Hook on encoder output z to verify z[:, -1] receives ZERO gradient when
-    # use_sigreg=False and recon_weight=0 (since z_next is stop-grad in MSE and ActionEncoder)
+    # Hook on encoder output z to verify z receives ZERO gradient from MSE/ActionEncoder
+    # when use_sigreg=False and recon losses are 0 (prevents MSE from collapsing encoder)
     z_holder = {}
     def _save_z_grad(module, inp, out):
         out.retain_grad()
@@ -172,17 +172,14 @@ def test_no_sigreg_uses_stopgrad_mse():
         loss, metrics = model(x)
         assert metrics["sigreg"].item() == 0.0
         loss.backward()
-        z_grad = z_holder["z"].grad
-        assert z_grad is not None
-        # Last word z[:, -1] only appears as MSE target z_next and ActionEncoder target (both detached)
-        assert z_grad[:, -1].abs().max().item() == 0.0, "Expected stop-grad on z_next when use_sigreg=False"
-        # Earlier words z[:, :-1] still receive gradients through predictor input
-        assert z_grad[:, :-1].abs().max().item() > 0.0
+        assert z_holder["z"].grad is None or z_holder["z"].grad.abs().max().item() == 0.0, (
+            "Expected MSE/ActionEncoder not to push encoder to collapse when use_sigreg=False"
+        )
     finally:
         handle.remove()
 
-    # With normal recon_weight=1.0, encoder output is unit-RMS normalized (prevents scale explosion)
-    # and all parameters receive finite gradients
+    # With normal recon_weight=1.0 and enc_recon_weight=0.5, encoder output is unit-RMS
+    # normalized and all parameters receive finite gradients
     cfg_full = _tiny_config(use_sigreg=False, sigreg_weight=0.0)
     model_full = _build_model(cfg_full)
     with torch.no_grad():

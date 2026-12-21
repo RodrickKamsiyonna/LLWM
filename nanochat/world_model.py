@@ -56,19 +56,26 @@ class WorldModelConfig:
     # Loss & regularization hyperparameters
     pred_weight: float = 1.0
     # SIGReg (LeJEPA, arXiv:2511.08544): 1024 slices, 17 knots on [0, 3.0], lambda=0.05
-    # When use_sigreg=False (--no-sigreg), SIGReg is disabled and MSE uses stop-grad on targets z_next.detach().
+    # Grouping into fixed-size groups of ~256 samples keeps Epps-Pulley in LeJEPA's exact
+    # B=256 sweet spot regardless of per-device batch size B or sequence length T.
+    # When use_sigreg=False (--no-sigreg), SIGReg is disabled, encoder outputs are unit-RMS
+    # normalized, and predictor/MSE detach z_curr & z_next so MSE cannot collapse the encoder.
     use_sigreg: bool = True
     sigreg_weight: float = 0.05
     sigreg_num_slices: int = 1024
     sigreg_num_knots: int = 17
     sigreg_t_max: float = 3.0
+    sigreg_group_size: int = 256
     sigreg_slice_chunk: int = 128
     # Action KL divergence with free bits
     kl_weight: float = 1e-3
     kl_free_bits: float = 0.1
-    # Decoder reconstruction loss (decoder sits on top of predictor)
+    # Decoder reconstruction loss: decoder sits on top of predictor ([z_0, z_pred])
+    # and also shares direct encoder reconstruction (enc_recon_weight * CE(decoder(z), bytes))
+    # so every word latent z_t is grounded in its bytes and cannot collapse.
     recon_weight: float = 1.0
-    recon_trunk_scale: float = 0.05  # gradient scale flowing from decoder into predictor/encoder (0.0 = detached)
+    enc_recon_weight: float = 0.5
+    recon_trunk_scale: float = 0.05  # gradient scale from predictor-decoder CE into predictor/encoder (0.0 = detached)
 
     def __post_init__(self):
         align = 64 if self.n_embd >= 256 else 32
@@ -329,12 +336,14 @@ class SIGReg(nn.Module):
         num_slices: int = 1024,
         num_knots: int = 17,
         t_max: float = 3.0,
-        slice_chunk: int = 256,
+        group_size: int = 256,
+        slice_chunk: int = 128,
     ):
         super().__init__()
         self.num_slices = num_slices
         self.num_knots = num_knots
         self.t_max = t_max
+        self.group_size = group_size
         self.slice_chunk = slice_chunk
 
         t_knots, weights, phi_0 = self._build_quadrature(num_knots, t_max, device=torch.device("cpu"))
@@ -363,21 +372,29 @@ class SIGReg(nn.Module):
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         """
-        Per-timestep SIGReg matching official LeJEPA `(*, N, D)` convention:
-        - For sequence inputs z of shape (B, T, D) with B >= 2, transposes to (T, B, D)
-          and runs the Epps-Pulley normality test independently on each timestep t across
-          the N = B batch elements, averaging over all T positions and M slices.
-        - For 2D inputs (N, D) or degenerate B == 1 sequences, evaluates over N samples.
+        Fixed-group SIGReg matching LeJEPA's `(*, N, D)` regime (N ≈ group_size = 256):
+        - For sequence inputs z of shape (B, T, D), organizes tokens along (T, B, D) into
+          groups of size `N = min(B*T, max(B, group_size))` so Epps-Pulley has enough
+          samples per group to make collapse strictly unprofitable (`lambda * N * 0.44 > 1`)
+          while remaining completely invariant to sequence length T.
+        - For 2D inputs (N, D), evaluates directly over N samples.
 
         Returns:
             Scalar fp32 Epps-Pulley SIGReg statistic (unweighted by lambda).
         """
-        if z.ndim == 3 and z.size(0) >= 2:
-            x = z.transpose(0, 1).float()  # (T, B, D)
+        D = z.size(-1)
+        if z.ndim == 3:
+            B, T, _ = z.shape
+            total_n = B * T
+            g_n = min(total_n, max(B, self.group_size))
+            num_g = max(1, total_n // g_n)
+            use_n = num_g * g_n
+            # Transpose to (T, B, D) first so each group mixes across all B sequences cleanly
+            x = z.transpose(0, 1).reshape(total_n, D)[:use_n].reshape(num_g, g_n, D).float()
         else:
-            x = z.reshape(1, -1, z.size(-1)).float()  # (1, N, D)
+            x = z.reshape(1, -1, D).float()
 
-        T_groups, N, D = x.shape
+        T_groups, N, _ = x.shape
         device = x.device
 
         # Sample random unit projection directions on S^(D-1)
@@ -691,6 +708,7 @@ class ByteWorldModel(nn.Module):
             num_slices=config.sigreg_num_slices,
             num_knots=config.sigreg_num_knots,
             t_max=config.sigreg_t_max,
+            group_size=config.sigreg_group_size,
             slice_chunk=config.sigreg_slice_chunk,
         )
 
@@ -744,7 +762,8 @@ class ByteWorldModel(nn.Module):
 
         # 4. Decoder
         self._init_conv_module(self.decoder)
-        nn.init.normal_(self.decoder.byte_head.weight, mean=0.0, std=0.001)
+        # Non-tiny head init (0.02 vs 0.001) ensures strong byte-CE gradients flow from step 0
+        nn.init.normal_(self.decoder.byte_head.weight, mean=0.0, std=0.02)
 
         # 5. SIGReg quadrature buffers
         self.sigreg.reset_buffers(device=device)
@@ -940,9 +959,12 @@ class ByteWorldModel(nn.Module):
         )
 
         # 4. Main causal Transformer predicts next word latent z_hat_{t+1} from (z_t, a_t)
-        z_pred = self.predictor(z_curr, action)  # (B, T-1, D_z)
+        #    When SIGReg is disabled (--no-sigreg), detach both z_curr and z_next from the
+        #    MSE path so MSE cannot collapse the encoder to a constant vector.
+        z_pred_in = z_curr if cfg.use_sigreg else z_curr.detach()
+        z_pred = self.predictor(z_pred_in, action)  # (B, T-1, D_z)
 
-        # 5. MSE prediction loss in fp32 (stop-grad on target z_next when SIGReg is disabled)
+        # 5. MSE prediction loss in fp32
         mse_target = z_next.float() if cfg.use_sigreg else z_next.detach().float()
         pred_loss = F.mse_loss(z_pred.float(), mse_target)
 
@@ -964,11 +986,23 @@ class ByteWorldModel(nn.Module):
             byte_ids.reshape(-1),
         )
 
+        # 7. Shared-decoder direct reconstruction on encoder representations z so every
+        #    word latent z_t (not only z_0) gets direct byte grounding and never collapses.
+        if cfg.enc_recon_weight > 0.0:
+            enc_byte_logits = self.decoder(z)
+            enc_recon_loss = F.cross_entropy(
+                enc_byte_logits.reshape(-1, cfg.byte_vocab_size),
+                byte_ids.reshape(-1),
+            )
+        else:
+            enc_recon_loss = torch.zeros((), device=z.device, dtype=torch.float32)
+
         total_loss = (
             cfg.pred_weight * pred_loss
             + cfg.sigreg_weight * sigreg_loss
             + eff_kl_weight * kl_loss
             + cfg.recon_weight * recon_loss
+            + cfg.enc_recon_weight * enc_recon_loss
         )
 
         metrics = {
@@ -978,8 +1012,10 @@ class ByteWorldModel(nn.Module):
             "kl_loss": kl_loss.detach(),
             "kl_raw": kl_raw.detach(),
             "recon_ce": recon_loss.detach(),
+            "enc_recon_ce": enc_recon_loss.detach(),
             "recon_bpb": (recon_loss / math.log(2.0)).detach(),
             "z_std": z.float().std().detach(),
+            "z_bt_std": z.float().std(dim=(0, 1)).mean().detach(),
             "action_std": action_std.mean().detach(),
             "action_norm": action_mu.norm(dim=-1).mean().detach(),
         }
