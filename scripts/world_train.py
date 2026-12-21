@@ -132,6 +132,7 @@ def main():
 
     # Loss & regularization (SIGReg arXiv:2511.08544 + free-bits KL)
     parser.add_argument("--pred-weight", type=float, default=1.0, help="MSE next-word prediction loss weight")
+    parser.add_argument("--no-sigreg", action="store_true", help="disable SIGReg and apply stop-grad to MSE target z_next.detach()")
     parser.add_argument("--sigreg-weight", type=float, default=0.05, help="SIGReg weight lambda (LeJEPA default: 0.05)")
     parser.add_argument("--sigreg-slices", type=int, default=1024, help="SIGReg random projection slices (LeJEPA default: 1024)")
     parser.add_argument("--sigreg-knots", type=int, default=17, help="SIGReg Epps-Pulley quadrature knots (LeJEPA default: 17)")
@@ -227,7 +228,8 @@ def main():
         n_embd=model_dim,
         window_pattern=args.window_pattern,
         pred_weight=args.pred_weight,
-        sigreg_weight=args.sigreg_weight,
+        use_sigreg=not args.no_sigreg,
+        sigreg_weight=0.0 if args.no_sigreg else args.sigreg_weight,
         sigreg_num_slices=args.sigreg_slices,
         sigreg_num_knots=args.sigreg_knots,
         sigreg_t_max=args.sigreg_tmax,

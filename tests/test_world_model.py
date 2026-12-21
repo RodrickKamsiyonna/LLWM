@@ -155,6 +155,42 @@ def test_sigreg_prevents_collapse():
     )
 
 
+def test_no_sigreg_uses_stopgrad_mse():
+    torch.manual_seed(8)
+    cfg = _tiny_config(use_sigreg=False, sigreg_weight=0.0, recon_weight=0.0)
+    model = _build_model(cfg)
+    x = torch.randint(0, BYTE_VOCAB_SIZE, (2, 10 * cfg.total_stride))
+
+    # Hook on encoder output z to verify z[:, -1] receives ZERO gradient when
+    # use_sigreg=False and recon_weight=0 (since z_next is stop-grad in MSE and ActionEncoder)
+    z_holder = {}
+    def _save_z_grad(module, inp, out):
+        out.retain_grad()
+        z_holder["z"] = out
+    handle = model.encoder.register_forward_hook(_save_z_grad)
+    try:
+        loss, metrics = model(x)
+        assert metrics["sigreg"].item() == 0.0
+        loss.backward()
+        z_grad = z_holder["z"].grad
+        assert z_grad is not None
+        # Last word z[:, -1] only appears as MSE target z_next and ActionEncoder target (both detached)
+        assert z_grad[:, -1].abs().max().item() == 0.0, "Expected stop-grad on z_next when use_sigreg=False"
+        # Earlier words z[:, :-1] still receive gradients through predictor input
+        assert z_grad[:, :-1].abs().max().item() > 0.0
+    finally:
+        handle.remove()
+
+    # With normal recon_weight=1.0, all parameters receive finite gradients
+    cfg_full = _tiny_config(use_sigreg=False, sigreg_weight=0.0)
+    model_full = _build_model(cfg_full)
+    loss2, metrics2 = model_full(x)
+    assert metrics2["sigreg"].item() == 0.0
+    loss2.backward()
+    for name, p in model_full.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad in {name}"
+
+
 def test_adaln_action_conditioning():
     torch.manual_seed(7)
     cfg = _tiny_config()

@@ -56,6 +56,8 @@ class WorldModelConfig:
     # Loss & regularization hyperparameters
     pred_weight: float = 1.0
     # SIGReg (LeJEPA, arXiv:2511.08544): 1024 slices, 17 knots on [0, 3.0], lambda=0.05
+    # When use_sigreg=False (--no-sigreg), SIGReg is disabled and MSE uses stop-grad on targets z_next.detach().
+    use_sigreg: bool = True
     sigreg_weight: float = 0.05
     sigreg_num_slices: int = 1024
     sigreg_num_knots: int = 17
@@ -919,8 +921,11 @@ class ByteWorldModel(nn.Module):
         z = self.encoder(byte_ids)
         assert z.size(1) >= 2, f"Need at least 2 word steps (got {z.size(1)}); increase byte sequence length."
 
-        # 2. SIGReg on encoder representations to prevent collapse (isotropic Gaussian target)
-        sigreg_loss = self.sigreg(z)
+        # 2. SIGReg on encoder representations (or disabled when --no-sigreg)
+        if cfg.use_sigreg and cfg.sigreg_weight > 0.0:
+            sigreg_loss = self.sigreg(z)
+        else:
+            sigreg_loss = torch.zeros((), device=z.device, dtype=torch.float32)
 
         # 3. Action encoder on consecutive detached word pairs (sg(z_t), sg(z_{t+1}))
         z_curr = z[:, :-1]  # (B, T-1, D_z)
@@ -932,8 +937,9 @@ class ByteWorldModel(nn.Module):
         # 4. Main causal Transformer predicts next word latent z_hat_{t+1} from (z_t, a_t)
         z_pred = self.predictor(z_curr, action)  # (B, T-1, D_z)
 
-        # 5. MSE prediction loss in fp32
-        pred_loss = F.mse_loss(z_pred.float(), z_next.float())
+        # 5. MSE prediction loss in fp32 (stop-grad on target z_next when SIGReg is disabled)
+        mse_target = z_next.float() if cfg.use_sigreg else z_next.detach().float()
+        pred_loss = F.mse_loss(z_pred.float(), mse_target)
 
         # 6. Decoder sits on top of the predictor and reconstructs the entire byte sequence:
         #    position 0 uses z_0 (encoder), positions 1..T-1 use z_pred (predictor output).
