@@ -131,19 +131,43 @@ def test_action_encoder_detaches_words_and_free_bits_kl():
 
 def test_sigreg_prevents_collapse():
     torch.manual_seed(3)
-    sigreg = SIGReg(num_slices=512, num_knots=17, t_max=3.0, slice_chunk=256)
+    sigreg = SIGReg(num_slices=512, num_knots=17, t_max=3.0, slice_chunk=128)
 
+    # 2D input anti-collapse check
     z_gauss = torch.randn(512, 64, requires_grad=True)
     loss_gauss = sigreg(z_gauss)
     loss_gauss.backward()
     assert z_gauss.grad is not None and torch.isfinite(z_gauss.grad).all()
 
-    # Collapsed constant representation should incur a massive SIGReg penalty
     z_collapsed = torch.ones(512, 64) * 0.1
     loss_collapsed = sigreg(z_collapsed)
     assert loss_collapsed.item() > 50.0 * loss_gauss.item(), (
         f"Expected collapsed loss ({loss_collapsed.item():.2f}) >> Gaussian loss ({loss_gauss.item():.2f})"
     )
+
+    # 3D sequence (B, T, D): per-timestep SIGReg must be invariant to sequence length T
+    z_short = torch.randn(16, 16, 64) * 0.6
+    z_long = torch.randn(16, 128, 64) * 0.6
+    l_short = sigreg(z_short).item()
+    l_long = sigreg(z_long).item()
+    assert 0.5 < (l_long / l_short) < 2.0, (
+        f"Per-timestep SIGReg should not scale with T! T=16 -> {l_short:.3f}, T=128 -> {l_long:.3f}"
+    )
+
+
+def test_adaln_action_conditioning():
+    torch.manual_seed(7)
+    cfg = _tiny_config()
+    model = _build_model(cfg)
+    model.eval()
+    z_in = torch.randn(2, 6, cfg.latent_dim)
+    a1 = torch.zeros(2, 6, cfg.action_dim)
+    a2 = torch.randn(2, 6, cfg.action_dim) * 2.0
+    with torch.no_grad():
+        out1 = model.predictor(z_in, a1)
+        out2 = model.predictor(z_in, a2)
+    diff = (out1 - out2).abs().max().item()
+    assert diff > 1e-5, f"AdaLN action conditioning had no effect on predictor output (diff={diff})"
 
 
 def test_encoder_progressive_width_to_transformer_and_param_bulk():

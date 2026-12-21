@@ -136,7 +136,7 @@ def main():
     parser.add_argument("--sigreg-slices", type=int, default=1024, help="SIGReg random projection slices (LeJEPA default: 1024)")
     parser.add_argument("--sigreg-knots", type=int, default=17, help="SIGReg Epps-Pulley quadrature knots (LeJEPA default: 17)")
     parser.add_argument("--sigreg-tmax", type=float, default=3.0, help="SIGReg quadrature domain [0, t_max] mirrored to [-t_max, t_max]")
-    parser.add_argument("--sigreg-slice-chunk", type=int, default=256, help="chunk size over SIGReg slices for bounded VRAM")
+    parser.add_argument("--sigreg-slice-chunk", type=int, default=128, help="chunk size over SIGReg slices for bounded VRAM")
     parser.add_argument("--kl-weight", type=float, default=1e-3, help="KL divergence weight on action posterior (default: 1e-3)")
     parser.add_argument("--kl-free-bits", type=float, default=0.1, help="KL free bits per action dimension in nats (default: 0.1)")
     parser.add_argument("--kl-warmup-steps", type=int, default=0, help="linear KL warmup steps (0 = full kl-weight from step 0)")

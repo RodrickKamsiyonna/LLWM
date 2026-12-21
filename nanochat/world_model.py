@@ -60,7 +60,7 @@ class WorldModelConfig:
     sigreg_num_slices: int = 1024
     sigreg_num_knots: int = 17
     sigreg_t_max: float = 3.0
-    sigreg_slice_chunk: int = 256
+    sigreg_slice_chunk: int = 128
     # Action KL divergence with free bits
     kl_weight: float = 1e-3
     kl_free_bits: float = 0.1
@@ -356,13 +356,21 @@ class SIGReg(nn.Module):
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         """
-        Args:
-            z: Encoder latent representations of shape (..., D).
+        Per-timestep SIGReg matching official LeJEPA `(*, N, D)` convention:
+        - For sequence inputs z of shape (B, T, D) with B >= 2, transposes to (T, B, D)
+          and runs the Epps-Pulley normality test independently on each timestep t across
+          the N = B batch elements, averaging over all T positions and M slices.
+        - For 2D inputs (N, D) or degenerate B == 1 sequences, evaluates over N samples.
+
         Returns:
             Scalar fp32 Epps-Pulley SIGReg statistic (unweighted by lambda).
         """
-        x = z.reshape(-1, z.size(-1)).float()
-        N, D = x.shape
+        if z.ndim == 3 and z.size(0) >= 2:
+            x = z.transpose(0, 1).float()  # (T, B, D)
+        else:
+            x = z.reshape(1, -1, z.size(-1)).float()  # (1, N, D)
+
+        T_groups, N, D = x.shape
         device = x.device
 
         # Sample random unit projection directions on S^(D-1)
@@ -375,27 +383,23 @@ class SIGReg(nn.Module):
         world_size = dist.get_world_size() if use_ddp else 1
         N_eff = float(N * world_size)
 
-        t = self.t_knots[:, None, None]  # (K, 1, 1)
-        phi_0 = self.phi_0[:, None]      # (K, 1)
-        w = self.weights[:, None]        # (K, 1)
-
         total_stat = torch.zeros((), device=device, dtype=torch.float32)
         chunk = max(1, self.slice_chunk)
         for start in range(0, self.num_slices, chunk):
             end = min(start + chunk, self.num_slices)
-            proj = x @ A[:, start:end]             # (N, M_c)
-            arg = t * proj[None, :, :]             # (K, N, M_c)
-            phi_cos = arg.cos().mean(dim=1)        # (K, M_c)
-            phi_sin = arg.sin().mean(dim=1)        # (K, M_c)
+            proj = x @ A[:, start:end]             # (T_groups, N, M_c)
+            arg = proj.unsqueeze(-1) * self.t_knots  # (T_groups, N, M_c, K)
+            phi_cos = arg.cos().mean(dim=1)        # (T_groups, M_c, K)
+            phi_sin = arg.sin().mean(dim=1)        # (T_groups, M_c, K)
             if use_ddp:
                 import torch.distributed.nn.functional as dist_fn
                 phi_cos = dist_fn.all_reduce(phi_cos, op=dist.ReduceOp.SUM) / world_size
                 phi_sin = dist_fn.all_reduce(phi_sin, op=dist.ReduceOp.SUM) / world_size
-            diff_sq = (phi_cos - phi_0).square() + phi_sin.square()
-            slice_stats = N_eff * (diff_sq * w).sum(dim=0)  # (M_c,)
+            diff_sq = (phi_cos - self.phi_0).square() + phi_sin.square()
+            slice_stats = N_eff * (diff_sq @ self.weights)  # (T_groups, M_c)
             total_stat = total_stat + slice_stats.sum()
 
-        return total_stat / self.num_slices
+        return total_stat / (T_groups * self.num_slices)
 
 
 # -----------------------------------------------------------------------------
@@ -475,31 +479,50 @@ class WorldMLP(nn.Module):
         return self.c_proj(F.relu(self.c_fc(x)).square())
 
 
+class AdaLN(nn.Module):
+    """
+    DiT-style Adaptive RMSNorm modulation conditioned on the latent action a_t.
+    Produces (shift_attn, scale_attn, gate_attn, shift_mlp, scale_mlp, gate_mlp).
+    """
+    def __init__(self, action_dim: int, n_embd: int):
+        super().__init__()
+        self.proj = Linear(action_dim, 6 * n_embd, bias=False)
+
+    def forward(self, action: torch.Tensor):
+        return self.proj(action).chunk(6, dim=-1)
+
+
 class WorldBlock(nn.Module):
     def __init__(self, config: WorldModelConfig, layer_idx: int):
         super().__init__()
         self.attn = WorldCausalSelfAttention(config, layer_idx)
         self.mlp = WorldMLP(config)
+        self.ada = AdaLN(config.action_dim, config.n_embd)
 
-    def forward(self, x, cos_sin, window_size, past_kv=None, use_cache=False):
-        attn_out, new_kv = self.attn(norm(x), cos_sin, window_size, past_kv=past_kv, use_cache=use_cache)
-        x = x + attn_out
-        x = x + self.mlp(norm(x))
+    def forward(self, x, action, cos_sin, window_size, past_kv=None, use_cache=False):
+        shift_a, scale_a, gate_a, shift_m, scale_m, gate_m = self.ada(action)
+        h_a = norm(x) * (1.0 + scale_a) + shift_a
+        attn_out, new_kv = self.attn(h_a, cos_sin, window_size, past_kv=past_kv, use_cache=use_cache)
+        x = x + (1.0 + gate_a) * attn_out
+        h_m = norm(x) * (1.0 + scale_m) + shift_m
+        x = x + (1.0 + gate_m) * self.mlp(h_m)
         return x, new_kv
 
 
 class CausalLatentTransformer(nn.Module):
     """
     Main Transformer body carrying the bulk of model parameters.
-    Takes current word latent z_t and action a_t causally and predicts next word latent z_hat_{t+1}.
+    Takes current word latent z_t and conditions every block (plus final norm)
+    on the latent action a_t via Adaptive Layer Norm (AdaLN) to predict z_hat_{t+1}.
     """
     def __init__(self, config: WorldModelConfig):
         super().__init__()
         self.config = config
         self.window_sizes = self._compute_window_sizes(config)
 
-        self.in_proj = Linear(config.latent_dim + config.action_dim, config.n_embd, bias=False)
+        self.in_proj = Linear(config.latent_dim, config.n_embd, bias=False)
         self.blocks = nn.ModuleList([WorldBlock(config, i) for i in range(config.n_layer)])
+        self.final_ada = Linear(config.action_dim, 2 * config.n_embd, bias=False)
         self.pred_head = Linear(config.n_embd, config.latent_dim, bias=False)
 
         # Nanochat per-layer residual scalars & mid-layer backout
@@ -547,7 +570,8 @@ class CausalLatentTransformer(nn.Module):
         assert T0 + T <= self.cos.size(1), f"Sequence length {T0 + T} exceeds rotary cache {self.cos.size(1)}"
         cos_sin = (self.cos[:, T0:T0 + T], self.sin[:, T0:T0 + T])
 
-        x = self.in_proj(torch.cat([z_in, a_in], dim=-1).to(COMPUTE_DTYPE))
+        a = a_in.to(COMPUTE_DTYPE)
+        x = self.in_proj(z_in.to(COMPUTE_DTYPE))
         x = norm(x)
         x0 = x
 
@@ -558,7 +582,7 @@ class CausalLatentTransformer(nn.Module):
         for i, block in enumerate(self.blocks):
             x = self.resid_lambdas[i].to(x.dtype) * x + self.x0_lambdas[i].to(x.dtype) * x0
             layer_past = None if past_kv is None else past_kv[i]
-            x, layer_kv = block(x, cos_sin, self.window_sizes[i], past_kv=layer_past, use_cache=use_cache)
+            x, layer_kv = block(x, a, cos_sin, self.window_sizes[i], past_kv=layer_past, use_cache=use_cache)
             if use_cache:
                 new_kv.append(layer_kv)
             if i == backout_layer:
@@ -566,7 +590,8 @@ class CausalLatentTransformer(nn.Module):
 
         if x_backout is not None:
             x = x - self.backout_lambda.to(x.dtype) * x_backout
-        x = norm(x)
+        shift_f, scale_f = self.final_ada(a).chunk(2, dim=-1)
+        x = norm(x) * (1.0 + scale_f) + shift_f
         z_pred = self.pred_head(x)
 
         if use_cache:
@@ -691,6 +716,10 @@ class ByteWorldModel(nn.Module):
             nn.init.zeros_(block.attn.c_proj.weight)
             nn.init.uniform_(block.mlp.c_fc.weight, -s * 0.4, s * 0.4)
             nn.init.zeros_(block.mlp.c_proj.weight)
+            # Near-zero AdaLN init: starts near identity (1 + scale ≈ 1, shift ≈ 0, 1 + gate ≈ 1)
+            # while providing non-zero gradients to ActionEncoder from step 0.
+            nn.init.normal_(block.ada.proj.weight, mean=0.0, std=1e-3)
+        nn.init.normal_(self.predictor.final_ada.weight, mean=0.0, std=1e-3)
 
         n_layer = self.config.n_layer
         for i in range(n_layer):
@@ -736,7 +765,15 @@ class ByteWorldModel(nn.Module):
     def num_scaling_params(self) -> dict[str, int]:
         encoder_params = sum(p.numel() for p in self.encoder.parameters())
         action_params = sum(p.numel() for p in self.action_encoder.parameters())
-        transformer_matrices = sum(p.numel() for p in self.predictor.blocks.parameters())
+        transformer_matrices = sum(
+            p.numel()
+            for block in self.predictor.blocks
+            for p in (*block.attn.parameters(), *block.mlp.parameters())
+        )
+        transformer_ada = (
+            sum(p.numel() for block in self.predictor.blocks for p in block.ada.parameters())
+            + sum(p.numel() for p in self.predictor.final_ada.parameters())
+        )
         transformer_io = (
             sum(p.numel() for p in self.predictor.in_proj.parameters())
             + sum(p.numel() for p in self.predictor.pred_head.parameters())
@@ -746,7 +783,7 @@ class ByteWorldModel(nn.Module):
             + self.predictor.x0_lambdas.numel()
             + self.predictor.backout_lambda.numel()
         )
-        transformer_total = transformer_matrices + transformer_io + transformer_scalars
+        transformer_total = transformer_matrices + transformer_ada + transformer_io + transformer_scalars
         decoder_params = sum(p.numel() for p in self.decoder.parameters())
         total = encoder_params + action_params + transformer_total + decoder_params
         assert total == sum(p.numel() for p in self.parameters()), "Parameter count mismatch"
@@ -754,6 +791,7 @@ class ByteWorldModel(nn.Module):
             "encoder": encoder_params,
             "action_encoder": action_params,
             "transformer_matrices": transformer_matrices,
+            "transformer_ada": transformer_ada,
             "transformer_io": transformer_io,
             "transformer_scalars": transformer_scalars,
             "transformer_total": transformer_total,
@@ -790,7 +828,14 @@ class ByteWorldModel(nn.Module):
         dmodel_lr_scale = (model_dim / 768) ** -0.5
         print0(f"Scaling AdamW LRs by (d_model/768)^-0.5 = {dmodel_lr_scale:.6f}")
 
-        matrix_params = list(self.predictor.blocks.parameters())
+        matrix_params = [
+            p
+            for block in self.predictor.blocks
+            for p in (*block.attn.parameters(), *block.mlp.parameters())
+        ]
+        ada_params = [
+            p for block in self.predictor.blocks for p in block.ada.parameters()
+        ] + list(self.predictor.final_ada.parameters())
         io_params = list(self.predictor.in_proj.parameters()) + list(self.predictor.pred_head.parameters())
         resid_params = [self.predictor.resid_lambdas]
         x0_params = [self.predictor.x0_lambdas]
@@ -800,7 +845,7 @@ class ByteWorldModel(nn.Module):
         decoder_params = list(self.decoder.parameters())
 
         total_grouped = (
-            len(matrix_params) + len(io_params) + len(resid_params) + len(x0_params)
+            len(matrix_params) + len(ada_params) + len(io_params) + len(resid_params) + len(x0_params)
             + len(backout_params) + len(encoder_params) + len(action_params) + len(decoder_params)
         )
         assert total_grouped == len(list(self.parameters())), "Optimizer parameter grouping mismatch"
@@ -809,6 +854,7 @@ class ByteWorldModel(nn.Module):
             dict(kind="adamw", params=encoder_params, lr=conv_lr, betas=(0.9, 0.99), eps=1e-10, weight_decay=0.01),
             dict(kind="adamw", params=action_params, lr=conv_lr, betas=(0.9, 0.99), eps=1e-10, weight_decay=0.01),
             dict(kind="adamw", params=decoder_params, lr=conv_lr, betas=(0.9, 0.99), eps=1e-10, weight_decay=0.01),
+            dict(kind="adamw", params=ada_params, lr=head_lr * dmodel_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
             dict(kind="adamw", params=io_params, lr=head_lr * dmodel_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
             dict(kind="adamw", params=resid_params, lr=scalar_lr * 0.01, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.05),
             dict(kind="adamw", params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),
@@ -829,11 +875,11 @@ class ByteWorldModel(nn.Module):
             ))
 
         # MuonAdamW uses @torch.compile(dynamic=False, fullgraph=True) on adamw_step_fused.
-        # Because the byte encoder, action encoder, and decoder introduce >8 distinct
+        # Because the byte encoder, action encoder, AdaLN, and decoder introduce >8 distinct
         # AdamW parameter shapes, raise Dynamo's recompile/cache limit so every shape caches cleanly.
         if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
-            torch._dynamo.config.recompile_limit = max(getattr(torch._dynamo.config, "recompile_limit", 8), 64)
-            torch._dynamo.config.cache_size_limit = max(getattr(torch._dynamo.config, "cache_size_limit", 8), 64)
+            torch._dynamo.config.recompile_limit = max(getattr(torch._dynamo.config, "recompile_limit", 8), 128)
+            torch._dynamo.config.cache_size_limit = max(getattr(torch._dynamo.config, "cache_size_limit", 8), 128)
 
         optimizer = MuonAdamW(param_groups)
         for group in optimizer.param_groups:
