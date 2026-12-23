@@ -1,292 +1,258 @@
 """
-Comprehensive unit tests for the Byte-Level Latent-Action World Model,
-SIGReg (arXiv:2511.08544), causal 1D-Conv encoder/decoder, free-bits KL
-action encoder, differentiable KV-cache planning, and ClimbMix byte dataloader.
+Comprehensive unit tests for the Large Embedding World Model (LLWM):
+- Nanochat original GPT body + AdaLN action conditioning + smear/backout/resid scalars
+- Large Embedding Transformer (LeT) embedding prediction & wte nearest-neighbor readout
+- Exact 3-loss objective: MSE (no stop-grad) + LeJEPA SIGReg (0.05) + Action KL (5e-3)
+- Differentiable functional KV-cache + smear rollouts & latent-action planning
+- MuonAdamW ZeRO-2 alignment & short training convergence without collapse
 """
 
-import tempfile
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 import torch
 
-from nanochat.byte_dataloader import (
-    BOS_BYTE,
-    BYTE_VOCAB_SIZE,
-    align_bytes,
-    byte_distributed_data_loader_with_state_bos_bestfit,
-    decode_bytes_to_text,
-    encode_text_to_bytes,
+from nanochat.world_model import (
+    EmbeddingWorldModel,
+    EppsPulley,
+    SIGReg,
+    WorldModelConfig,
 )
-from nanochat.world_model import ByteWorldModel, SIGReg, WorldModelConfig
 from nanochat.planning import (
     evaluate_planning,
     plan_text_prompt_to_goal,
-    prefill_context_kv,
+    prefill_context_cache,
     rollout_world_model,
 )
+from scripts.world_train import _SyntheticTokenizer, synthetic_token_data_loader
 
 
 def _tiny_config(**overrides) -> WorldModelConfig:
     defaults = dict(
-        encoder_strides=(2, 2, 2),
-        max_word_len=32,
-        latent_dim=None,  # defaults to n_embd (256)
-        action_dim=32,
-        enc_base_dim=64,
-        idm_hidden=128,
+        sequence_len=64,
+        vocab_size=257,
         n_layer=4,
         n_head=4,
         n_kv_head=4,
         n_embd=256,
         window_pattern="L",
+        action_dim=32,
+        idm_hidden=128,
+        sigreg_weight=0.05,
         sigreg_num_slices=128,
         sigreg_num_knots=17,
         sigreg_t_max=3.0,
+        sigreg_group_size=64,
         sigreg_slice_chunk=64,
-        kl_weight=1e-3,
+        kl_weight=5e-3,
         kl_free_bits=0.1,
     )
     defaults.update(overrides)
     return WorldModelConfig(**defaults)
 
 
-def _build_model(cfg: WorldModelConfig) -> ByteWorldModel:
+def _build_model(cfg: WorldModelConfig) -> EmbeddingWorldModel:
     with torch.device("meta"):
-        model = ByteWorldModel(cfg)
+        model = EmbeddingWorldModel(cfg)
     model.to_empty(device=torch.device("cpu"))
     model.init_weights()
     return model
 
 
-def test_encoder_strict_causality():
+def test_default_hyperparameters_and_exact_three_losses():
+    default_cfg = WorldModelConfig()
+    assert default_cfg.sigreg_weight == pytest.approx(0.05)
+    assert default_cfg.kl_weight == pytest.approx(5e-3)
+
     torch.manual_seed(0)
-    cfg = _tiny_config(encoder_strides=(2, 2, 2))
+    cfg = _tiny_config()
     model = _build_model(cfg)
-    model.eval()
-    S = cfg.total_stride  # 8
-    T = 10
-    x1 = torch.randint(0, BYTE_VOCAB_SIZE, (2, T * S))
-    x2 = x1.clone()
-    # Mutate all bytes strictly after chunk t_cut=4 (i.e. indices >= 5*S)
-    t_cut = 4
-    x2[:, (t_cut + 1) * S:] = (x2[:, (t_cut + 1) * S:] + 13) % BYTE_VOCAB_SIZE
+    x = torch.randint(0, cfg.vocab_size, (2, 16))
+    y = torch.randint(0, cfg.vocab_size, (2, 16))
+    # Contiguous shifted batch like Nanochat dataloader
+    seq = torch.randint(0, cfg.vocab_size, (2, 17))
+    x, y = seq[:, :-1], seq[:, 1:]
 
-    with torch.no_grad():
-        z1 = model.encode(x1)
-        z2 = model.encode(x2)
+    loss, metrics = model(x, y, sample_action=True)
+    expected = (
+        (1.0 - cfg.sigreg_weight) * metrics["pred_mse"]
+        + cfg.sigreg_weight * metrics["sigreg"]
+        + cfg.kl_weight * metrics["kl_loss"]
+    )
+    assert torch.allclose(loss.detach(), expected, atol=1e-5), (
+        f"Total loss {loss.item()} != exact 3-loss sum {expected.item()}"
+    )
 
-    assert z1.shape == (2, T, cfg.latent_dim)
-    max_diff_prefix = (z1[:, :t_cut + 1] - z2[:, :t_cut + 1]).abs().max().item()
-    assert max_diff_prefix == 0.0, f"Encoder leaked future bytes! max_diff={max_diff_prefix}"
-    max_diff_suffix = (z1[:, t_cut + 1:] - z2[:, t_cut + 1:]).abs().max().item()
-    assert max_diff_suffix > 1e-4, "Encoder output should respond to mutated suffix bytes"
+    # Verify NO stop-gradient on MSE target: a token appearing ONLY at the final target position
+    # must still receive a non-zero gradient in wte when sigreg_weight=0 and kl_weight=0.
+    cfg_mse_only = _tiny_config(sigreg_weight=0.0, kl_weight=0.0)
+    model_mse = _build_model(cfg_mse_only)
+    seq_unique = torch.randint(0, 200, (2, 12))
+    target_only_token = 250
+    seq_unique[0, -1] = target_only_token
+    loss_mse, _ = model_mse(seq_unique)
+    loss_mse.backward()
+    grad_target_only = model_mse.wte.weight.grad[target_only_token]
+    assert grad_target_only.abs().sum().item() > 0.0, (
+        "Target token embedding received zero gradient! MSE target must NOT be stop-grad."
+    )
 
 
-def test_decoder_strict_causality():
+def test_epps_pulley_and_sigreg_matches_lejepa():
     torch.manual_seed(1)
-    cfg = _tiny_config(encoder_strides=(2, 2, 2))
-    model = _build_model(cfg)
-    model.eval()
-    S = cfg.total_stride
-    T = 8
-    z1 = torch.randn(2, T, cfg.latent_dim)
-    z2 = z1.clone()
-    t_cut = 3
-    z2[:, t_cut + 1:] = torch.randn_like(z2[:, t_cut + 1:])
+    t_max, n_points, num_slices = 3.0, 17, 128
+    ep = EppsPulley(t_max=t_max, n_points=n_points)
 
-    with torch.no_grad():
-        logits1 = model.decode(z1)
-        logits2 = model.decode(z2)
+    # Verify exact LeJEPA trapezoidal quadrature weights on [0, t_max] doubled for [-t_max, t_max]
+    dt = t_max / (n_points - 1)
+    expected_t = torch.linspace(0.0, t_max, n_points)
+    expected_phi = torch.exp(-0.5 * expected_t.square())
+    expected_w = torch.full((n_points,), 2.0 * dt)
+    expected_w[[0, -1]] = dt
+    expected_w = expected_w * expected_phi
+    assert torch.allclose(ep.t, expected_t)
+    assert torch.allclose(ep.phi, expected_phi)
+    assert torch.allclose(ep.weights, expected_w)
 
-    assert logits1.shape == (2, T * S, BYTE_VOCAB_SIZE)
-    max_diff_prefix = (logits1[:, :(t_cut + 1) * S] - logits2[:, :(t_cut + 1) * S]).abs().max().item()
-    assert max_diff_prefix == 0.0, f"Decoder leaked future latents! max_diff={max_diff_prefix}"
+    # Verify exact parity with direct LeJEPA EppsPulley calculation
+    proj = torch.randn(3, 64, num_slices)
+    stat = ep(proj)
+    assert stat.shape == (3, num_slices)
+    xt = proj.unsqueeze(-1) * expected_t
+    ref_err = (xt.cos().mean(dim=-3) - expected_phi).square() + xt.sin().mean(dim=-3).square()
+    ref_stat = (ref_err @ expected_w) * 64.0
+    assert torch.allclose(stat, ref_stat, atol=1e-5)
 
-
-def test_action_encoder_detaches_words_and_free_bits_kl():
-    torch.manual_seed(2)
-    cfg = _tiny_config(action_dim=32, kl_free_bits=0.1)
-    model = _build_model(cfg)
-
-    z_curr = torch.randn(2, 6, cfg.latent_dim, requires_grad=True)
-    z_next = torch.randn(2, 6, cfg.latent_dim, requires_grad=True)
-
-    action, kl_loss, kl_raw, mu, std = model.action_encoder(z_curr, z_next, sample=True)
-    assert action.shape == (2, 6, cfg.action_dim)
-
-    # Backprop through action & kl_loss must NOT send gradients into z_curr or z_next
-    (action.square().mean() + kl_loss).backward()
-    assert z_curr.grad is None, "z_curr must be detached inside ActionEncoder"
-    assert z_next.grad is None, "z_next must be detached inside ActionEncoder"
-
-    # With zero heads (mu=0, logstd=0 -> std=1), kl_raw == 0 and kl_loss == action_dim * free_bits
-    with torch.no_grad():
-        model.action_encoder.mu_head.weight.zero_()
-        model.action_encoder.logstd_head.weight.zero_()
-        _, kl_loss0, kl_raw0, _, _ = model.action_encoder(z_curr.detach(), z_next.detach(), sample=False)
-    assert abs(kl_raw0.item()) < 1e-6
-    assert abs(kl_loss0.item() - cfg.action_dim * cfg.kl_free_bits) < 1e-5
-
-
-def test_sigreg_prevents_collapse():
-    torch.manual_seed(3)
-    sigreg = SIGReg(num_slices=512, num_knots=17, t_max=3.0, slice_chunk=128)
-
-    # 2D input anti-collapse check
-    z_gauss = torch.randn(512, 64, requires_grad=True)
-    loss_gauss = sigreg(z_gauss)
+    # Anti-collapse test on 2D inputs
+    sigreg = SIGReg(num_slices=512, num_knots=17, t_max=3.0, group_size=256, slice_chunk=128)
+    e_gauss = torch.randn(256, 64, requires_grad=True)
+    loss_gauss = sigreg(e_gauss)
     loss_gauss.backward()
-    assert z_gauss.grad is not None and torch.isfinite(z_gauss.grad).all()
+    assert e_gauss.grad is not None and torch.isfinite(e_gauss.grad).all()
 
-    z_collapsed = torch.ones(512, 64) * 0.1
-    loss_collapsed = sigreg(z_collapsed)
+    e_collapsed = torch.ones(256, 64) * 0.1
+    loss_collapsed = sigreg(e_collapsed)
     assert loss_collapsed.item() > 50.0 * loss_gauss.item(), (
         f"Expected collapsed loss ({loss_collapsed.item():.2f}) >> Gaussian loss ({loss_gauss.item():.2f})"
     )
 
-    # 3D sequence (B, T, D): per-timestep SIGReg must be invariant to sequence length T
-    z_short = torch.randn(16, 16, 64) * 0.6
-    z_long = torch.randn(16, 128, 64) * 0.6
-    l_short = sigreg(z_short).item()
-    l_long = sigreg(z_long).item()
+    # Sequence-length invariance on 3D (B, T, D) inputs
+    e_short = torch.randn(16, 16, 64) * 0.6
+    e_long = torch.randn(16, 128, 64) * 0.6
+    l_short = sigreg(e_short).item()
+    l_long = sigreg(e_long).item()
     assert 0.5 < (l_long / l_short) < 2.0, (
-        f"Per-timestep SIGReg should not scale with T! T=16 -> {l_short:.3f}, T=128 -> {l_long:.3f}"
+        f"SIGReg should be invariant to T! T=16 -> {l_short:.3f}, T=128 -> {l_long:.3f}"
     )
 
 
-def test_no_sigreg_uses_stopgrad_mse():
-    torch.manual_seed(8)
-    cfg = _tiny_config(use_sigreg=False, sigreg_weight=0.0, recon_weight=0.0, enc_recon_weight=0.0)
+def test_action_encoder_detaches_embeddings_and_kl():
+    torch.manual_seed(2)
+    cfg = _tiny_config(action_dim=32, kl_free_bits=0.1)
     model = _build_model(cfg)
-    x = torch.randint(0, BYTE_VOCAB_SIZE, (2, 10 * cfg.total_stride))
 
-    # Hook on encoder output z to verify z receives ZERO gradient from MSE/ActionEncoder
-    # when use_sigreg=False and recon losses are 0 (prevents MSE from collapsing encoder)
-    z_holder = {}
-    def _save_z_grad(module, inp, out):
-        out.retain_grad()
-        z_holder["z"] = out
-    handle = model.encoder.register_forward_hook(_save_z_grad)
-    try:
-        loss, metrics = model(x)
-        assert metrics["sigreg"].item() == 0.0
-        loss.backward()
-        assert z_holder["z"].grad is None or z_holder["z"].grad.abs().max().item() == 0.0, (
-            "Expected MSE/ActionEncoder not to push encoder to collapse when use_sigreg=False"
-        )
-    finally:
-        handle.remove()
+    e_curr = torch.randn(2, 6, cfg.n_embd, requires_grad=True)
+    e_next = torch.randn(2, 6, cfg.n_embd, requires_grad=True)
 
-    # With normal recon_weight=1.0 and enc_recon_weight=0.5, encoder output is unit-RMS
-    # normalized and all parameters receive finite gradients
-    cfg_full = _tiny_config(use_sigreg=False, sigreg_weight=0.0)
-    model_full = _build_model(cfg_full)
+    action, kl_loss, kl_raw, mu, std = model.action_encoder(e_curr, e_next, sample=True)
+    assert action.shape == (2, 6, cfg.action_dim)
+
+    (action.square().mean() + kl_loss).backward()
+    assert e_curr.grad is None, "e_curr must be detached inside ActionEncoder"
+    assert e_next.grad is None, "e_next must be detached inside ActionEncoder"
+
     with torch.no_grad():
-        z_normed = model_full.encode(x).float()
-        rms = z_normed.pow(2).mean(dim=-1).sqrt()
-        assert torch.allclose(rms, torch.ones_like(rms), atol=1e-4), "Expected unit-RMS z when use_sigreg=False"
-    loss2, metrics2 = model_full(x)
-    assert metrics2["sigreg"].item() == 0.0
-    loss2.backward()
-    for name, p in model_full.named_parameters():
-        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad in {name}"
+        model.action_encoder.mu_head.weight.zero_()
+        model.action_encoder.logstd_head.weight.zero_()
+        _, kl_loss0, kl_raw0, _, _ = model.action_encoder(e_curr.detach(), e_next.detach(), sample=False)
+    assert abs(kl_raw0.item()) < 1e-6
+    assert abs(kl_loss0.item() - cfg.action_dim * cfg.kl_free_bits) < 1e-5
 
 
 def test_adaln_action_conditioning():
-    torch.manual_seed(7)
+    torch.manual_seed(3)
     cfg = _tiny_config()
     model = _build_model(cfg)
     model.eval()
-    z_in = torch.randn(2, 6, cfg.latent_dim)
+    e_in = torch.randn(2, 6, cfg.n_embd)
     a1 = torch.zeros(2, 6, cfg.action_dim)
     a2 = torch.randn(2, 6, cfg.action_dim) * 2.0
     with torch.no_grad():
-        out1 = model.predictor(z_in, a1)
-        out2 = model.predictor(z_in, a2)
+        out1 = model.predictor(e_in, a1)
+        out2 = model.predictor(e_in, a2)
     diff = (out1 - out2).abs().max().item()
     assert diff > 1e-5, f"AdaLN action conditioning had no effect on predictor output (diff={diff})"
 
 
-def test_encoder_progressive_width_to_transformer_and_param_bulk():
-    # Verify channel pyramid gradually widens from byte level up to Transformer width n_embd
-    cfg_d4 = _tiny_config(n_layer=4, n_embd=256, n_head=4, n_kv_head=4)
-    assert cfg_d4.encoder_channels == (64, 128, 192, 256)
-    assert cfg_d4.latent_dim == 256
-    with torch.device("meta"):
-        m_d4 = ByteWorldModel(cfg_d4)
-    assert m_d4.encoder.channels == (64, 128, 192, 256)
-    assert m_d4.decoder.channels == (256, 192, 128, 64)
-    c4 = m_d4.num_scaling_params()
-    assert c4["transformer_total"] / c4["total"] > 0.70
-
-    cfg_d12 = WorldModelConfig(n_layer=12, n_embd=768, n_head=6, n_kv_head=6)
-    assert cfg_d12.encoder_channels == (192, 384, 576, 768)
-    assert cfg_d12.latent_dim == 768
-    with torch.device("meta"):
-        m_d12 = ByteWorldModel(cfg_d12)
-    assert m_d12.encoder.channels == (192, 384, 576, 768)
-    assert m_d12.decoder.channels == (768, 576, 384, 192)
-    c12 = m_d12.num_scaling_params()
-    assert c12["transformer_total"] / c12["total"] > 0.85
+def test_let_readout_exact_self_retrieval():
+    torch.manual_seed(4)
+    cfg = _tiny_config()
+    model = _build_model(cfg)
+    ids = torch.randint(0, cfg.vocab_size, (3, 12))
+    with torch.no_grad():
+        e = model.encode(ids)
+        for metric in ("l2", "cosine"):
+            recovered = model.readout(e, metric=metric)
+            assert torch.equal(recovered, ids), f"LeT readout ({metric}) failed exact self-retrieval"
 
 
 @pytest.mark.parametrize("window_pattern", ["L", "SSSL"])
-def test_differentiable_kv_cache_rollout_parity(window_pattern):
-    torch.manual_seed(4)
-    cfg = _tiny_config(window_pattern=window_pattern, max_word_len=32)
+def test_differentiable_cache_rollout_parity(window_pattern):
+    torch.manual_seed(5)
+    cfg = _tiny_config(window_pattern=window_pattern, sequence_len=32)
     model = _build_model(cfg)
+    # Activate non-zero smear_lambda to verify smear parity across functional RolloutCache too
+    with torch.no_grad():
+        model.predictor.smear_lambda.fill_(0.35)
     model.eval()
 
     B, T_ctx, H = 2, 5, 4
-    z_ctx = torch.randn(B, T_ctx, cfg.latent_dim)
+    e_ctx = torch.randn(B, T_ctx, cfg.n_embd)
     actions_plan = torch.randn(B, H, cfg.action_dim, requires_grad=True)
 
-    # Path A: functional KV-cache rollout
-    past_kv = prefill_context_kv(model, z_ctx)
-    z_traj_kv = rollout_world_model(model, z_ctx[:, -1:], actions_plan, past_kv=past_kv)
+    # Path A: functional RolloutCache rollout
+    cache = prefill_context_cache(model, e_ctx)
+    e_traj_kv = rollout_world_model(model, e_ctx[:, -1:], actions_plan, cache=cache)
 
-    # Verify differentiability w.r.t. planned actions
-    z_traj_kv.square().mean().backward()
+    e_traj_kv.square().mean().backward()
     assert actions_plan.grad is not None and actions_plan.grad.abs().sum().item() > 0
 
-    # Path B: naive full-sequence causal teacher-forced rollout using the same actions
+    # Path B: naive full-sequence causal forward using the exact same actions
     with torch.no_grad():
-        a_ctx = model.action_encoder.encode_mean(z_ctx[:, :-1], z_ctx[:, 1:])
-        z_seq = z_ctx.clone()
+        a_ctx = model.action_encoder.encode_mean(e_ctx[:, :-1], e_ctx[:, 1:])
+        e_seq = e_ctx.clone()
         a_seq = a_ctx.clone()
         preds_full = []
         for h in range(H):
             a_step = actions_plan.detach()[:, h:h + 1]
             a_in = torch.cat([a_seq, a_step], dim=1)
-            z_in = z_seq
-            out = model.predictor(z_in, a_in)
-            z_next = out[:, -1:, :]
-            preds_full.append(z_next)
-            z_seq = torch.cat([z_seq, z_next], dim=1)
+            out = model.predictor(e_seq, a_in)
+            e_next = out[:, -1:, :]
+            preds_full.append(e_next)
+            e_seq = torch.cat([e_seq, e_next], dim=1)
             a_seq = a_in
-        z_traj_full = torch.cat(preds_full, dim=1)
+        e_traj_full = torch.cat(preds_full, dim=1)
 
-    max_diff = (z_traj_kv.detach() - z_traj_full).abs().max().item()
-    assert max_diff < 1e-4, f"KV cache rollout diverged from full causal forward: max_diff={max_diff}"
+    max_diff = (e_traj_kv.detach() - e_traj_full).abs().max().item()
+    assert max_diff < 1e-4, f"RolloutCache diverged from full causal forward: max_diff={max_diff}"
 
 
 def test_planning_reduces_goal_mse_and_decodes():
-    torch.manual_seed(5)
-    cfg = _tiny_config()
+    torch.manual_seed(6)
+    tokenizer = _SyntheticTokenizer()
+    cfg = _tiny_config(vocab_size=tokenizer.get_vocab_size())
     model = _build_model(cfg)
     before_weights = [p.detach().clone() for p in model.parameters()]
 
     for goal in [".", " Paris"]:
         res = plan_text_prompt_to_goal(
             model,
+            tokenizer=tokenizer,
             prompt="The capital of France is",
             goal=goal,
-            horizon=3,
+            horizon=4,
             num_restarts=2,
             plan_steps=20,
             plan_lr=0.1,
-            prior_weight=1e-3,
+            prior_weight=5e-3,
         )
         assert res.final_goal_mse < res.init_goal_mse, (
             f"Planning failed to reduce goal MSE for goal={goal!r}: "
@@ -295,15 +261,37 @@ def test_planning_reduces_goal_mse_and_decodes():
         assert isinstance(res.decoded_full, str)
         assert isinstance(res.decoded_plan, str)
 
+    # Full evaluate_planning suite with synthetic val loader
+    val_loader = ((vx, vy) for vx, vy, _ in synthetic_token_data_loader(tokenizer, B=2, T=32, device="cpu"))
+    eval_out = evaluate_planning(
+        model,
+        tokenizer=tokenizer,
+        val_loader=val_loader,
+        prompts=[("The capital of France is", " Paris", 4)],
+        val_batches=2,
+        val_plan_samples=2,
+        plan_context_tokens=8,
+        plan_horizon=4,
+        plan_restarts=2,
+        plan_steps=15,
+        verbose=False,
+    )
+    assert "val/pred_mse" in eval_out["metrics"]
+    assert "val/sigreg" in eval_out["metrics"]
+    assert "val/kl_raw" in eval_out["metrics"]
+    assert "val/readout_acc" in eval_out["metrics"]
+    assert "plan/prompt_final_goal_mse" in eval_out["metrics"]
+
     # Ensure model weights & requires_grad flags were not modified by planning
     for p, p0 in zip(model.parameters(), before_weights):
         assert p.requires_grad is True
         assert torch.equal(p.detach(), p0)
 
 
-def test_training_step_and_zero2_alignment():
-    torch.manual_seed(6)
-    cfg = _tiny_config()
+def test_training_step_zero2_alignment_and_non_collapse():
+    torch.manual_seed(7)
+    tokenizer = _SyntheticTokenizer()
+    cfg = _tiny_config(vocab_size=tokenizer.get_vocab_size(), sequence_len=32, sigreg_group_size=64)
     model = _build_model(cfg)
     optimizer = model.setup_optimizer()
 
@@ -316,12 +304,14 @@ def test_training_step_and_zero2_alignment():
                         f"Large AdamW param {p.shape} has shape[0] not divisible by 8 for multi-GPU ZeRO-2"
                     )
 
-    x = torch.randint(0, BYTE_VOCAB_SIZE, (2, 16 * cfg.total_stride))
-    loss, metrics = model(x)
-    assert torch.isfinite(loss)
-    loss.backward()
+    loader = synthetic_token_data_loader(tokenizer, B=4, T=32, device="cpu")
+    x, y, _ = next(loader)
+    loss0, m0 = model(x, y)
+    assert torch.isfinite(loss0)
+    loss0.backward()
 
-    # Every single parameter must receive a finite gradient
+    # Note: smear_lambda starts at 0 so smear_gate receives 0 grad on step 0 unless smear_lambda != 0,
+    # while every parameter should have a non-None finite gradient tensor.
     for name, p in model.named_parameters():
         assert p.grad is not None, f"Parameter {name} received no gradient!"
         assert torch.isfinite(p.grad).all(), f"Non-finite gradient in {name}"
@@ -329,25 +319,20 @@ def test_training_step_and_zero2_alignment():
     optimizer.step()
     model.zero_grad(set_to_none=True)
 
+    # Short 12-step optimization: MSE should decrease and embeddings must NOT collapse (z_bt_std > 0.5)
+    init_mse = m0["pred_mse"].item()
+    last_m = m0
+    for _ in range(12):
+        x, y, _ = next(loader)
+        loss, last_m = model(x, y)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        model.zero_grad(set_to_none=True)
 
-def test_byte_parquet_dataloader_roundtrip():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        texts = [
-            "Hello world! ClimbMix byte sequence packing test.",
-            "Another document with unicode café and punctuation.",
-            "Short doc.",
-        ] * 50
-        table = pa.table({"text": texts})
-        pq.write_table(table, f"{tmpdir}/shard_00000.parquet")
-        pq.write_table(table, f"{tmpdir}/shard_00001.parquet")
-
-        loader = byte_distributed_data_loader_with_state_bos_bestfit(
-            B=4, L_bytes=64, split="train", stride=8, device="cpu", buffer_size=16, data_dir=tmpdir
-        )
-        batch, state = next(loader)
-        assert batch.shape == (4, 64)
-        assert (batch[:, 0] == BOS_BYTE).all(), "Every BOS-aligned row must start with BOS_BYTE"
-        assert batch.min().item() >= 0 and batch.max().item() < BYTE_VOCAB_SIZE
-        decoded = decode_bytes_to_text(batch[0])
-        assert "ClimbMix" in decoded or "document" in decoded or "Short" in decoded
-        assert state["epoch"] == 1
+    assert last_m["pred_mse"].item() < init_mse, (
+        f"Expected MSE to decrease over training ({init_mse:.4f} -> {last_m['pred_mse'].item():.4f})"
+    )
+    assert last_m["z_bt_std"].item() > 0.5, (
+        f"Embeddings collapsed! z_bt_std={last_m['z_bt_std'].item():.4f}"
+    )
