@@ -2,6 +2,14 @@
 Train the Large Embedding World Model (LLWM) combining Nanochat GPT with
 Large Embedding Transformers (LeT), LeJEPA SIGReg, and AdaLN latent actions.
 
+Configured to match Nanochat's standard model size, batch size, and muP/Power-Lines
+scaling laws (`scripts/base_train.py`):
+  - Default `--depth=20` (model_dim=1280, n_head=10, max_seq_len=2048, window_pattern='SSSL')
+  - Default `--device-batch-size=32`, `--total-batch-size=-1` (auto Power-Lines optimal:
+    524,288 tokens at d12, 1,048,576 tokens at d20)
+  - Default `--target-param-data-ratio=12` (auto computes optimal `num_iterations`)
+  - Supports H100 `--fp8` training (with BF16 evaluation/planning via `disable_fp8`)
+
 Only 3 losses are used (NO cross-entropy / lm_head loss, NO stop-grad on MSE):
   L = (1 - sigreg_weight) * MSE(e_hat_{t+1}, e_{t+1})
       + sigreg_weight * SIGReg(e)          [default 0.05]
@@ -9,19 +17,20 @@ Only 3 losses are used (NO cross-entropy / lm_head loss, NO stop-grad on MSE):
 
 Run from the repo root directory:
   # 1) Prepare ClimbMix shards & Nanochat BPE tokenizer (if not already done):
-  python -m nanochat.dataset -n 16
+  python -m nanochat.dataset -n 170
   python -m scripts.tok_train
 
-  # 2) Train on single GPU:
-  python -m scripts.world_train --depth=12 --device-batch-size=16 --total-batch-size=65536
+  # 2) Train standard Nanochat d20 on 1x H200/H100 (H200 141GB+ fits --device-batch-size=64 or 128):
+  python -m scripts.world_train --fp8 --device-batch-size=64
 
   # 3) Train distributed on 8 GPUs:
-  torchrun --standalone --nproc_per_node=8 -m scripts.world_train --depth=12
+  torchrun --standalone --nproc_per_node=8 -m scripts.world_train --depth=20 --fp8
 
   # 4) Quick CPU smoke test (offline synthetic corpus):
-  python -m scripts.world_train --depth=4 --max-seq-len=64 --device-batch-size=2 \
-      --total-batch-size=128 --num-iterations=10 --eval-every=5 --plan-steps=15 \
-      --plan-restarts=2 --synthetic-data
+  python -m scripts.world_train --depth=4 --max-seq-len=32 --window-pattern=L \
+      --device-batch-size=2 --total-batch-size=64 --num-iterations=10 \
+      --eval-every=5 --plan-steps=15 --plan-restarts=2 --sigreg-slices=128 \
+      --synthetic-data --no-compile
 """
 
 import os
@@ -31,6 +40,7 @@ import json
 import math
 import time
 import argparse
+from contextlib import contextmanager
 from dataclasses import asdict
 
 try:
@@ -38,6 +48,7 @@ try:
 except ImportError:
     wandb = None
 import torch
+import torch.nn as nn
 import torch.distributed as dist
 
 from nanochat.common import (
@@ -53,6 +64,8 @@ from nanochat.common import (
     print0,
     print_banner,
 )
+from nanochat.flash_attention import HAS_FA3, USE_FA3
+from nanochat.gpt import Linear
 from nanochat.world_model import EmbeddingWorldModel, WorldModelConfig
 from nanochat.planning import DEFAULT_PLAN_PROMPTS, evaluate_planning
 
@@ -124,6 +137,47 @@ def synthetic_token_data_loader(tokenizer, B: int, T: int, device="cpu"):
 
 
 # -----------------------------------------------------------------------------
+# FP8 helper (matching Nanochat scripts/base_train.py)
+
+@contextmanager
+def disable_fp8(model: nn.Module):
+    """Temporarily swap Float8Linear modules with Linear for BF16 evaluation & planning."""
+    fp8_locations = []
+    for name, module in model.named_modules():
+        if "Float8" in type(module).__name__:
+            if "." in name:
+                parent_name, attr_name = name.rsplit(".", 1)
+                parent = model.get_submodule(parent_name)
+            else:
+                parent = model
+                attr_name = name
+            fp8_locations.append((parent, attr_name, module))
+
+    if not fp8_locations:
+        yield
+        return
+
+    for parent, attr_name, fp8_module in fp8_locations:
+        linear = Linear(
+            fp8_module.in_features,
+            fp8_module.out_features,
+            bias=fp8_module.bias is not None,
+            device="meta",
+            dtype=fp8_module.weight.dtype,
+        )
+        linear.weight = fp8_module.weight
+        if fp8_module.bias is not None:
+            linear.bias = fp8_module.bias
+        setattr(parent, attr_name, linear)
+
+    try:
+        yield
+    finally:
+        for parent, attr_name, fp8_module in fp8_locations:
+            setattr(parent, attr_name, fp8_module)
+
+
+# -----------------------------------------------------------------------------
 # Checkpoint helpers
 
 def save_world_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data, rank=0):
@@ -178,16 +232,18 @@ def main():
     # Logging & runtime
     parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb)")
     parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+    parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU)")
+    parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise")
     parser.add_argument("--compile", action="store_true", help="force torch.compile (auto-enabled on CUDA unless --no-compile)")
     parser.add_argument("--no-compile", action="store_true", help="disable torch.compile")
     parser.add_argument("--synthetic-data", action="store_true", help="use built-in synthetic token corpus for offline smoke tests")
 
-    # Main Nanochat GPT Transformer body
-    parser.add_argument("--depth", type=int, default=12, help="depth of the main causal Transformer")
+    # Main Nanochat standard Transformer body (matching scripts/base_train.py)
+    parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model (Nanochat standard: 20)")
     parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
-    parser.add_argument("--head-dim", type=int, default=128, help="attention head dimension (nudged if model_dim smaller)")
-    parser.add_argument("--max-seq-len", type=int, default=2048, help="max token sequence length (Nanochat default: 2048)")
-    parser.add_argument("--window-pattern", type=str, default="L", help="sliding window pattern ('L' for full causal context, or e.g. 'SSSL' on FA3)")
+    parser.add_argument("--head-dim", type=int, default=128, help="target attention head dimension")
+    parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length (Nanochat standard: 2048)")
+    parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding window pattern tiled across layers (Nanochat standard: 'SSSL'; use 'L' without FA3)")
 
     # Latent action encoder geometry
     parser.add_argument("--action-dim", type=int, default=32, help="latent action dim (multiple of 32 for multi-GPU ZeRO-2)")
@@ -205,20 +261,24 @@ def main():
     parser.add_argument("--kl-warmup-steps", type=int, default=0, help="linear KL warmup steps (0 = full kl-weight from step 0)")
     parser.add_argument("--readout-metric", type=str, default="l2", choices=["l2", "cosine"], help="LeT embedding readout metric")
 
-    # Optimization & training horizon
-    parser.add_argument("--num-iterations", type=int, default=5000, help="number of optimization steps")
-    parser.add_argument("--device-batch-size", type=int, default=16, help="per-device batch size (sequences)")
-    parser.add_argument("--total-batch-size", type=int, default=65536, help="total batch size in tokens across all ranks and grad accum")
-    parser.add_argument("--matrix-lr", type=float, default=0.02, help="Muon LR for Transformer 2D matrices")
-    parser.add_argument("--embedding-lr", type=float, default=0.005, help="AdamW LR for token embedding table `wte`")
-    parser.add_argument("--action-lr", type=float, default=0.002, help="AdamW LR for ActionEncoder")
-    parser.add_argument("--head-lr", type=float, default=0.004, help="AdamW LR for AdaLN projections and pred_head")
-    parser.add_argument("--scalar-lr", type=float, default=0.5, help="AdamW LR for residual/x0 scalars")
-    parser.add_argument("--weight-decay", type=float, default=0.05, help="cautious weight decay for Muon")
+    # Training horizon (exact Nanochat base_train.py precedence: num_iterations > target_flops > target_param_data_ratio)
+    parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = compute from scaling laws)")
+    parser.add_argument("--target-flops", type=float, default=-1.0, help="calculate num_iterations to reach target_flops (-1 = disable)")
+    parser.add_argument("--target-param-data-ratio", type=float, default=12, help="calculate num_iterations to maintain data:param ratio (Nanochat standard: 12)")
+
+    # Optimization (exact Nanochat standard batch size & scaling laws)
+    parser.add_argument("--device-batch-size", type=int, default=32, help="per-device batch size (Nanochat standard: 32; 234GB GPU can use 64 or 128)")
+    parser.add_argument("--total-batch-size", type=int, default=-1, help="total batch size in tokens (-1 = auto Power-Lines optimal: 524,288 at d12, 1,048,576 at d20)")
+    parser.add_argument("--matrix-lr", type=float, default=0.02, help="Muon LR for Transformer 2D matrices (Nanochat standard: 0.02)")
+    parser.add_argument("--embedding-lr", type=float, default=0.005, help="AdamW base LR for token embedding table `wte`")
+    parser.add_argument("--action-lr", type=float, default=0.002, help="AdamW base LR for ActionEncoder")
+    parser.add_argument("--head-lr", type=float, default=0.004, help="AdamW base LR for AdaLN projections and pred_head")
+    parser.add_argument("--scalar-lr", type=float, default=0.5, help="AdamW LR for residual/x0 scalars (Nanochat standard: 0.5)")
+    parser.add_argument("--weight-decay", type=float, default=0.28, help="cautious weight decay for Muon at d12 ref (Nanochat standard: 0.28, auto-scaled by T_epoch)")
     parser.add_argument("--grad-clip", type=float, default=1.0, help="global gradient norm clip (<= 0 disables)")
-    parser.add_argument("--warmup-steps", type=int, default=100, help="LR linear warmup steps")
-    parser.add_argument("--warmdown-ratio", type=float, default=0.5, help="fraction of iterations for LR linear warmdown")
-    parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of peak LR")
+    parser.add_argument("--warmup-steps", type=int, default=40, help="LR linear warmup steps (Nanochat standard: 40)")
+    parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="fraction of iterations for LR linear warmdown (Nanochat standard: 0.65)")
+    parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of peak LR (Nanochat standard: 0.05)")
     parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from checkpoint step (-1 = disable)")
 
     # Planning evaluation (every 500 steps by default)
@@ -261,6 +321,17 @@ def main():
     use_dummy_wandb = args.run == "dummy" or not master_process
     wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-world", name=args.run, config=user_config)
 
+    # Flash Attention status (matching base_train.py)
+    if USE_FA3:
+        print0("✓ Using Flash Attention 3: efficient, new and awesome.")
+    else:
+        if HAS_FA3 and COMPUTE_DTYPE != torch.bfloat16:
+            print0(f"WARNING: Flash Attention 3 only supports bf16, but COMPUTE_DTYPE={COMPUTE_DTYPE}. Using PyTorch SDPA fallback")
+        else:
+            print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback")
+        if args.window_pattern != "L":
+            print0(f"WARNING: SDPA has no native sliding window support (window_pattern='{args.window_pattern}'). Use --window-pattern L if FA3 is unavailable.")
+
     # -------------------------------------------------------------------------
     # Nanochat original BPE tokenizer (with offline fallback only for --synthetic-data)
     if args.synthetic_data:
@@ -278,40 +349,40 @@ def main():
     print0(f"Vocab size: {vocab_size:,}")
 
     # -------------------------------------------------------------------------
-    # Build WorldModelConfig (Nanochat original width/head scaling)
-    base_dim = args.depth * args.aspect_ratio
-    head_dim = min(args.head_dim, base_dim) if base_dim >= 64 else 64
-    model_dim = ((base_dim + head_dim - 1) // head_dim) * head_dim
-    num_heads = model_dim // head_dim
-    idm_hidden = None if args.idm_hidden <= 0 else args.idm_hidden
+    # Build WorldModelConfig via Nanochat meta-device factory (supports d12 scaling reference)
+    def build_model_meta(depth: int) -> EmbeddingWorldModel:
+        base_dim = depth * args.aspect_ratio
+        head_dim = min(args.head_dim, base_dim) if base_dim >= 64 else 64
+        model_dim = ((base_dim + head_dim - 1) // head_dim) * head_dim
+        num_heads = model_dim // head_dim
+        idm_hidden = None if args.idm_hidden <= 0 else args.idm_hidden
+        cfg = WorldModelConfig(
+            sequence_len=args.max_seq_len,
+            vocab_size=vocab_size,
+            n_layer=depth,
+            n_head=num_heads,
+            n_kv_head=num_heads,
+            n_embd=model_dim,
+            window_pattern=args.window_pattern,
+            action_dim=args.action_dim,
+            idm_hidden=idm_hidden,
+            sigreg_weight=args.sigreg_weight,
+            sigreg_num_slices=args.sigreg_slices,
+            sigreg_num_knots=args.sigreg_knots,
+            sigreg_t_max=args.sigreg_tmax,
+            sigreg_group_size=args.sigreg_group_size,
+            sigreg_slice_chunk=args.sigreg_slice_chunk,
+            kl_weight=args.kl_weight,
+            kl_free_bits=args.kl_free_bits,
+            readout_metric=args.readout_metric,
+        )
+        with torch.device("meta"):
+            return EmbeddingWorldModel(cfg)
 
-    config = WorldModelConfig(
-        sequence_len=args.max_seq_len,
-        vocab_size=vocab_size,
-        n_layer=args.depth,
-        n_head=num_heads,
-        n_kv_head=num_heads,
-        n_embd=model_dim,
-        window_pattern=args.window_pattern,
-        action_dim=args.action_dim,
-        idm_hidden=idm_hidden,
-        sigreg_weight=args.sigreg_weight,
-        sigreg_num_slices=args.sigreg_slices,
-        sigreg_num_knots=args.sigreg_knots,
-        sigreg_t_max=args.sigreg_tmax,
-        sigreg_group_size=args.sigreg_group_size,
-        sigreg_slice_chunk=args.sigreg_slice_chunk,
-        kl_weight=args.kl_weight,
-        kl_free_bits=args.kl_free_bits,
-        readout_metric=args.readout_metric,
-    )
-
+    model = build_model_meta(args.depth)
+    config = model.config
     config_dict = asdict(config)
     print0(f"WorldModelConfig:\n{json.dumps(config_dict, indent=2)}")
-
-    # Meta-device init pattern from Nanochat
-    with torch.device("meta"):
-        model = EmbeddingWorldModel(config)
     model.to_empty(device=device)
     model.init_weights()
 
@@ -338,6 +409,29 @@ def main():
         model.load_state_dict(model_data, strict=True, assign=True)
         del model_data
 
+    # -------------------------------------------------------------------------
+    # Optional FP8 training on H100+ (before torch.compile, matching base_train.py)
+    if args.fp8:
+        if device_type != "cuda":
+            print0("Warning: FP8 training requires CUDA, ignoring --fp8 flag")
+        else:
+            from nanochat.fp8 import Float8LinearConfig, convert_to_float8_training
+
+            def fp8_module_filter(mod: nn.Module, fqn: str) -> bool:
+                if not isinstance(mod, nn.Linear):
+                    return False
+                if mod.in_features % 16 != 0 or mod.out_features % 16 != 0:
+                    return False
+                if min(mod.in_features, mod.out_features) < 128:
+                    return False
+                return True
+
+            fp8_config = Float8LinearConfig.from_recipe_name(args.fp8_recipe)
+            num_linear = sum(1 for m in model.modules() if isinstance(m, nn.Linear))
+            convert_to_float8_training(model, config=fp8_config, module_filter_fn=fp8_module_filter)
+            num_fp8 = sum(1 for m in model.modules() if "Float8" in type(m).__name__)
+            print0(f"✓ FP8 training enabled ({args.fp8_recipe} scaling) - converted {num_fp8}/{num_linear} linear layers")
+
     orig_model = model
     should_compile = (args.compile or (device_type == "cuda" and not args.no_compile)) and not args.no_compile
     if should_compile:
@@ -345,14 +439,82 @@ def main():
         model = torch.compile(model, dynamic=False)
 
     # -------------------------------------------------------------------------
+    # Nanochat scaling laws (exact base_train.py formulas for batch size, LR, WD, horizon)
+    def get_scaling_params(m: EmbeddingWorldModel) -> int:
+        pc = m.num_scaling_params()
+        return pc["transformer_matrices"] + pc["transformer_ada"] + pc["pred_head"]
+
+    num_scaling_params = get_scaling_params(orig_model)
+    flops_per_token = orig_model.estimate_flops()
+    print0(f"Estimated FLOPs per token: {flops_per_token:e}")
+
+    ratio_for_scaling = args.target_param_data_ratio if args.target_param_data_ratio > 0 else 12.0
+    target_tokens = int(ratio_for_scaling * num_scaling_params)
+
+    d12_ref = build_model_meta(12)
+    D_REF = ratio_for_scaling * get_scaling_params(d12_ref)
+    B_REF = 2 ** 19  # 524,288 tokens (Nanochat d12 reference batch size)
+
+    # 1) Optimal total batch size via Power Lines (B_opt ~ D^0.383)
+    total_batch_size = args.total_batch_size
+    if total_batch_size == -1:
+        batch_size_ratio = target_tokens / D_REF
+        predicted_batch_size = B_REF * (batch_size_ratio ** 0.383)
+        total_batch_size = 2 ** round(math.log2(predicted_batch_size))
+        print0(f"Auto-computed optimal batch size: {total_batch_size:,} tokens")
+
+    # Ensure total_batch_size is compatible with micro-batch size
+    tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len
+    world_tokens_per_fwdbwd = tokens_per_fwdbwd * ddp_world_size
+    if total_batch_size < world_tokens_per_fwdbwd:
+        total_batch_size = world_tokens_per_fwdbwd
+        print0(f"Adjusted total_batch_size up to minimum micro-batch size: {total_batch_size:,} tokens")
+    assert total_batch_size % world_tokens_per_fwdbwd == 0, (
+        f"total_batch_size ({total_batch_size:,}) must be a multiple of "
+        f"device_batch_size * max_seq_len * world_size ({world_tokens_per_fwdbwd:,})"
+    )
+    grad_accum_steps = total_batch_size // world_tokens_per_fwdbwd
+    print0(
+        f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,} | "
+        f"Total batch: {total_batch_size:,} tokens => grad_accum_steps={grad_accum_steps}"
+    )
+
+    # 2) Batch size LR scaling: eta ~ sqrt(B / B_REF)
+    batch_ratio = total_batch_size / B_REF
+    batch_lr_scale = batch_ratio ** 0.5 if batch_ratio != 1.0 else 1.0
+    if batch_lr_scale != 1.0:
+        print0(f"Scaling LRs by {batch_lr_scale:.4f} for batch size {total_batch_size:,} (reference: {B_REF:,})")
+
+    # 3) Weight decay T_epoch scaling: lambda = lambda_ref * sqrt(B / B_REF) * (D_REF / D)
+    weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / target_tokens)
+    if weight_decay_scaled != args.weight_decay:
+        print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
+
+    # 4) Number of optimization iterations (exact Nanochat precedence)
+    assert args.num_iterations > 0 or args.target_param_data_ratio > 0 or args.target_flops > 0
+    if args.num_iterations > 0:
+        num_iterations = args.num_iterations
+        print0(f"Using user-provided number of iterations: {num_iterations:,}")
+    elif args.target_flops > 0:
+        num_iterations = round(args.target_flops / (flops_per_token * total_batch_size))
+        print0(f"Calculated number of iterations from target FLOPs: {num_iterations:,}")
+    else:
+        num_iterations = target_tokens // total_batch_size
+        print0(f"Calculated number of iterations from target data:param ratio: {num_iterations:,}")
+    total_tokens = total_batch_size * num_iterations
+    print0(f"Total number of training tokens: {total_tokens:,}")
+    print0(f"Tokens : Scaling params ratio: {total_tokens / num_scaling_params:.2f}")
+    print0(f"Total training FLOPs estimate: {flops_per_token * total_tokens:e}")
+
+    # -------------------------------------------------------------------------
     # Optimizer & GradScaler
     optimizer = orig_model.setup_optimizer(
-        matrix_lr=args.matrix_lr,
-        embedding_lr=args.embedding_lr,
-        action_lr=args.action_lr,
-        head_lr=args.head_lr,
-        scalar_lr=args.scalar_lr,
-        weight_decay=args.weight_decay,
+        matrix_lr=args.matrix_lr * batch_lr_scale,
+        embedding_lr=args.embedding_lr * batch_lr_scale,
+        action_lr=args.action_lr * batch_lr_scale,
+        head_lr=args.head_lr * batch_lr_scale,
+        scalar_lr=args.scalar_lr * batch_lr_scale,
+        weight_decay=weight_decay_scaled,
     )
     if resuming:
         optimizer.load_state_dict(optimizer_data)
@@ -382,30 +544,9 @@ def main():
         )
 
     x, y, dataloader_state_dict = next(train_loader)
-
-    # Batch size & gradient accumulation (measured in tokens)
-    tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len
-    world_tokens_per_fwdbwd = tokens_per_fwdbwd * ddp_world_size
-    if args.total_batch_size < world_tokens_per_fwdbwd:
-        total_batch_size = world_tokens_per_fwdbwd
-        print0(f"Adjusted total_batch_size up to minimum micro-batch size: {total_batch_size:,} tokens")
-    else:
-        assert args.total_batch_size % world_tokens_per_fwdbwd == 0, (
-            f"total_batch_size ({args.total_batch_size}) must be a multiple of "
-            f"device_batch_size * max_seq_len * world_size ({world_tokens_per_fwdbwd})"
-        )
-        total_batch_size = args.total_batch_size
-    grad_accum_steps = total_batch_size // world_tokens_per_fwdbwd
-    print0(
-        f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,} | "
-        f"Total batch: {total_batch_size:,} tokens => grad_accum_steps={grad_accum_steps}"
-    )
-
-    num_iterations = args.num_iterations
-    flops_per_token = orig_model.estimate_flops()
     plan_prompts = parse_plan_prompts(args.plan_prompt, args.plan_horizon)
 
-    # Schedules
+    # Schedules (matching Nanochat base_train.py)
     def get_lr_multiplier(it: int) -> float:
         warmup_iters = max(1, args.warmup_steps)
         warmdown_iters = max(1, round(args.warmdown_ratio * num_iterations))
@@ -428,7 +569,7 @@ def main():
         return 0.97
 
     def get_weight_decay(it: int) -> float:
-        return args.weight_decay * 0.5 * (1.0 + math.cos(math.pi * it / max(num_iterations, 1)))
+        return weight_decay_scaled * 0.5 * (1.0 + math.cos(math.pi * it / max(num_iterations, 1)))
 
     def get_kl_weight(it: int) -> float:
         if args.kl_warmup_steps <= 0:
@@ -456,22 +597,23 @@ def main():
             if master_process:
                 print0(f"\n--- Planning Evaluation @ step {step:05d} ---")
                 val_loader = build_val_loader()
-                eval_out = evaluate_planning(
-                    orig_model,
-                    tokenizer=tokenizer,
-                    val_loader=val_loader,
-                    prompts=plan_prompts,
-                    val_batches=args.eval_val_batches,
-                    val_plan_samples=args.eval_val_plan_samples,
-                    plan_context_tokens=args.plan_context_tokens,
-                    plan_horizon=args.plan_horizon,
-                    plan_goal_tokens=args.plan_goal_tokens,
-                    plan_restarts=args.plan_restarts,
-                    plan_steps=args.plan_steps,
-                    plan_lr=args.plan_lr,
-                    plan_prior_weight=args.plan_prior_weight,
-                    verbose=True,
-                )
+                with disable_fp8(orig_model):
+                    eval_out = evaluate_planning(
+                        orig_model,
+                        tokenizer=tokenizer,
+                        val_loader=val_loader,
+                        prompts=plan_prompts,
+                        val_batches=args.eval_val_batches,
+                        val_plan_samples=args.eval_val_plan_samples,
+                        plan_context_tokens=args.plan_context_tokens,
+                        plan_horizon=args.plan_horizon,
+                        plan_goal_tokens=args.plan_goal_tokens,
+                        plan_restarts=args.plan_restarts,
+                        plan_steps=args.plan_steps,
+                        plan_lr=args.plan_lr,
+                        plan_prior_weight=args.plan_prior_weight,
+                        verbose=True,
+                    )
                 em = eval_out["metrics"]
                 last_plan_mse = em.get("plan/prompt_final_goal_mse", em.get("val/plan_final_goal_mse"))
                 summary = " | ".join(f"{k}={v:.4f}" for k, v in em.items())
@@ -494,6 +636,7 @@ def main():
                     "model_config": config_dict,
                     "user_config": user_config,
                     "device_batch_size": args.device_batch_size,
+                    "max_seq_len": args.max_seq_len,
                     "total_batch_size": total_batch_size,
                     "dataloader_state_dict": dataloader_state_dict,
                     "loop_state": {"total_training_time": total_training_time},
