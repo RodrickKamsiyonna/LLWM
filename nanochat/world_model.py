@@ -1,31 +1,43 @@
 """
-Large Embedding World Model (LLWM) combining Nanochat GPT with
-Large Embedding Transformers (LeT) and LeJEPA SIGReg.
+Continuous Latent-Space Language World Model (LLWM) built on Nanochat GPT
+with Causal Encoder, AdaLN Main Transformer Predictor, LeJEPA SIGReg, and
+Causal Decoder Transformer.
 
 Architecture:
-1. Token Embedding Table (`wte`): Original Nanochat BPE token embedding table
-   mapping discrete tokens into continuous embeddings e_t in R^D.
-   No byte-level conv encoder/decoder and no discrete lm_head CE output layer.
-2. ActionEncoder (Inverse Dynamics Model): Takes two consecutive detached token
-   embeddings (sg(e_t), sg(e_{t+1})) and outputs a Gaussian latent action
-   posterior q(a_t | e_t, e_{t+1}) regularized by KL divergence against N(0, I).
-3. CausalEmbeddingTransformer (Main Body): Nanochat GPT-style causal Transformer
-   (RoPE, QK-norm, GQA, sliding window, ReLU^2 MLP, resid/x0/smear/backout scalars)
-   conditioned on the latent action a_t via Adaptive Layer Norm (AdaLN) at every
-   block and final norm. Takes (e_t, a_t) causally and predicts the next token
-   embedding e_hat_{t+1}. Supports differentiable functional KV-cache rollouts
-   for latent-action planning.
-4. Readout (outside the model & training loss, following LeT): Decodes predicted
-   embeddings back to discrete tokens by nearest-neighbor lookup against `wte`.
+1. CausalTextEncoder (~1/8 main Transformer size, e.g. ~100M for an ~800M main
+   Transformer via half width & half depth):
+   Standard Nanochat causal self-attention Transformer (wte, RoPE, QK-norm, GQA,
+   sliding window, ReLU^2 MLP, resid/x0/smear/backout scalars) with an unconstrained
+   linear output projection `out_proj` producing continuous contextual latents
+   z_t in R^{D_z}.
+2. SIGReg (LeJEPA, arXiv:2511.08544):
+   Sketched Isotropic Gaussian Regularizer (Epps-Pulley univariate characteristic
+   function test over random hypersphere slices) applied directly to the encoder
+   representations `z` to enforce isotropic Gaussian geometry N(0, I) and prevent
+   representation collapse without stop-gradients on MSE targets.
+3. ActionEncoder (Inverse Dynamics Model):
+   Takes consecutive detached encoder latents (sg(z_t), sg(z_{t+1})) and outputs
+   a Gaussian latent action posterior q(a_t | z_t, z_{t+1}) regularized by
+   free-bits KL divergence against N(0, I).
+4. CausalLatentTransformer (Main Body, ~8x encoder size):
+   Nanochat GPT-style causal Transformer conditioned on the latent action a_t via
+   Adaptive Layer Norm (AdaLN) at every block and final norm. Projects z_t into
+   main width `n_embd`, runs causal AdaLN blocks, and projects back to `latent_dim`
+   to predict the next continuous latent z_hat_{t+1} via MSE loss. Supports
+   differentiable functional KV-cache rollouts for latent-action planning.
+5. CausalTextDecoder (same size as the encoder, sitting on top of the main Transformer):
+   Standard Nanochat causal self-attention Transformer taking the predictor output
+   z_hat_{t+1} (or concatenated [z_ctx, z_traj] during planning) and decoding it
+   back into BPE token logits via `lm_head` with logit softcapping.
 
-Training Objective (ONLY 3 losses — NO stop-grad on MSE, NO cross-entropy loss):
-  L = (1 - lambda_sigreg) * MSE(e_hat_{t+1}, e_{t+1})
-      + lambda_sigreg * SIGReg(e)
-      + lambda_kl * KL(q(a_t | e_t, e_{t+1}) || N(0, I))
+Training Objective (end-to-end):
+  L = (1 - lambda_sigreg) * MSE(z_hat_{t+1}, z_{t+1})
+      + lambda_sigreg * SIGReg(z)
+      + lambda_kl * KL(q(a_t | z_t, z_{t+1}) || N(0, I))
+      + lambda_ce * CE(Decoder(z_hat_{t+1}), y)
 
 References:
 - Nanochat GPT: https://github.com/karpathy/nanochat
-- Large Embedding Transformer (LeT): https://sihanxu.me/large-embedding-transformer
 - LeJEPA / SIGReg (Balestriero & LeCun, arXiv:2511.08544): https://github.com/galilai-group/lejepa
 """
 
@@ -46,21 +58,29 @@ from nanochat.optim import MuonAdamW
 @dataclass
 class WorldModelConfig:
     # Nanochat original BPE token geometry
-    sequence_len: int = 2048
+    sequence_len: int = 1024
     vocab_size: int = 32768
 
-    # Main Nanochat GPT Transformer body
+    # Main Nanochat GPT Transformer body (carries bulk of parameters, e.g. ~800M at d26)
     n_layer: int = 12
     n_head: int = 6
     n_kv_head: int = 6
     n_embd: int = 768
     window_pattern: str = "SSSL"
 
+    # Encoder & Decoder Transformer geometry (identical size, auto ~1:8 of main Transformer:
+    # half depth and half width -> ~100M when main Transformer is ~800M)
+    enc_n_layer: Optional[int] = None
+    enc_n_embd: Optional[int] = None
+    enc_n_head: Optional[int] = None
+    enc_n_kv_head: Optional[int] = None
+    latent_dim: Optional[int] = None
+
     # Latent action (Inverse Dynamics Model) geometry
     action_dim: int = 32
     idm_hidden: Optional[int] = None
 
-    # Loss hyperparameters (ONLY 3 losses: MSE + SIGReg + KL)
+    # Loss hyperparameters
     # SIGReg (LeJEPA, arXiv:2511.08544): 1024 slices, 17 knots on [0, 3.0], lambda=0.05
     sigreg_weight: float = 0.05
     sigreg_num_slices: int = 1024
@@ -73,29 +93,92 @@ class WorldModelConfig:
     kl_weight: float = 5e-3
     kl_free_bits: float = 0.1
 
-    # LeT embedding readout metric ("l2" is exact for MSE; "cosine" is also supported)
-    readout_metric: str = "l2"
+    # End-to-end Decoder CE loss on predictor output
+    ce_weight: float = 1.0
+    logit_softcap: float = 15.0
 
     def __post_init__(self):
-        align = 64 if self.n_embd >= 256 else 32
+        assert self.n_embd % self.n_head == 0, f"n_embd ({self.n_embd}) must be divisible by n_head ({self.n_head})"
+        assert self.n_kv_head <= self.n_head and self.n_head % self.n_kv_head == 0
+
+        main_head_dim = self.n_embd // self.n_head
+
+        # Auto-size encoder/decoder to ~1/8 of main Transformer (half depth, half width)
+        if self.enc_n_layer is None or self.enc_n_layer <= 0:
+            self.enc_n_layer = max(1, self.n_layer // 2)
+
+        if self.enc_n_embd is None or self.enc_n_embd <= 0:
+            target_dim = max(32, self.n_embd // 2)
+            # Keep main_head_dim (e.g. 128 for FA3) when target_dim >= main_head_dim
+            enc_hd = main_head_dim if target_dim >= main_head_dim else min(64, target_dim)
+            self.enc_n_embd = max(enc_hd, (target_dim // enc_hd) * enc_hd)
+
+        if self.enc_n_head is None or self.enc_n_head <= 0:
+            enc_hd = main_head_dim if self.enc_n_embd >= main_head_dim and self.enc_n_embd % main_head_dim == 0 else (
+                64 if self.enc_n_embd >= 64 and self.enc_n_embd % 64 == 0 else (
+                    32 if self.enc_n_embd >= 32 and self.enc_n_embd % 32 == 0 else self.enc_n_embd
+                )
+            )
+            self.enc_n_head = max(1, self.enc_n_embd // enc_hd)
+
+        if self.enc_n_kv_head is None or self.enc_n_kv_head <= 0:
+            self.enc_n_kv_head = self.enc_n_head
+
+        assert self.enc_n_embd % self.enc_n_head == 0, (
+            f"enc_n_embd ({self.enc_n_embd}) must be divisible by enc_n_head ({self.enc_n_head})"
+        )
+        assert self.enc_n_kv_head <= self.enc_n_head and self.enc_n_head % self.enc_n_kv_head == 0
+
+        if self.latent_dim is None or self.latent_dim <= 0:
+            self.latent_dim = self.enc_n_embd
+
+        align = 64 if self.latent_dim >= 256 else 32
         if self.idm_hidden is None or self.idm_hidden <= 0:
-            self.idm_hidden = min(512, max(128, ((self.n_embd // 2) // align) * align))
+            self.idm_hidden = min(512, max(128, ((self.latent_dim // 2) // align) * align))
+
         assert self.sigreg_num_knots >= 3 and self.sigreg_num_knots % 2 == 1, (
             f"sigreg_num_knots must be an odd integer >= 3 (got {self.sigreg_num_knots})"
         )
         assert 0.0 <= self.sigreg_weight < 1.0, (
             f"sigreg_weight must be in [0, 1) for LeJEPA (1 - lambda)*MSE + lambda*SIGReg (got {self.sigreg_weight})"
         )
-        assert self.readout_metric in ("l2", "cosine"), (
-            f"readout_metric must be 'l2' or 'cosine' (got {self.readout_metric!r})"
-        )
+        assert self.ce_weight >= 0.0, f"ce_weight must be >= 0 (got {self.ce_weight})"
 
 
 @dataclass
 class RolloutCache:
-    """Functional differentiable cache for autoregressive embedding-space rollouts."""
+    """Functional differentiable cache for autoregressive latent-space rollouts."""
     kv: list[tuple[torch.Tensor, torch.Tensor]]
     prev_x: torch.Tensor
+
+
+# -----------------------------------------------------------------------------
+# Shared helpers for Nanochat sliding window & RoPE
+
+def _compute_window_sizes(window_pattern: str, sequence_len: int, n_layer: int) -> list[tuple[int, int]]:
+    pattern = window_pattern.upper()
+    assert all(c in "SL" for c in pattern), f"Invalid window_pattern: {pattern}. Use only S and L."
+    long_window = sequence_len
+    short_window = max(64, -(-long_window // 4 // 128) * 128)
+    char_to_window = {"L": (long_window, 0), "S": (short_window, 0)}
+    window_sizes = [char_to_window[pattern[i % len(pattern)]] for i in range(n_layer)]
+    window_sizes[-1] = (long_window, 0)
+    return window_sizes
+
+
+def _precompute_rotary_embeddings(
+    seq_len: int,
+    head_dim: int,
+    device: torch.device,
+    base: float = 100000.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
+    inv_freq = 1.0 / (base ** (channel_range / head_dim))
+    t = torch.arange(seq_len, dtype=torch.float32, device=device)
+    freqs = torch.outer(t, inv_freq)
+    cos = freqs.cos().to(COMPUTE_DTYPE)[None, :, None, :]
+    sin = freqs.sin().to(COMPUTE_DTYPE)[None, :, None, :]
+    return cos, sin
 
 
 # -----------------------------------------------------------------------------
@@ -168,7 +251,7 @@ class SIGReg(nn.Module):
 
     Implements SlicingUnivariateTest(EppsPulley(t_max=3.0, n_points=17), num_slices=1024):
     - Draws M random unit directions A on the hypersphere S^(D-1) synchronized across DDP ranks.
-    - Projects embeddings onto A in memory-bounded chunks (mathematically identical to full matmul).
+    - Projects encoder latents onto A in memory-bounded chunks (mathematically identical to full matmul).
     - Evaluates Epps-Pulley normality test on each 1D slice and averages across slices and groups.
     - For 3D sequence batches (B, T, D), groups along (T, B, D) so the global effective group size
       N_eff = local_g * world_size stays in LeJEPA's B=256 sweet spot regardless of B, T, or GPUs.
@@ -192,20 +275,20 @@ class SIGReg(nn.Module):
     def reset_buffers(self, device: torch.device):
         self.univariate_test.reset_buffers(device=device)
 
-    def forward(self, e: torch.Tensor) -> torch.Tensor:
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            e: Embeddings of shape (B, T, D) or (*, N, D).
+            z: Encoder latent representations of shape (B, T, D) or (*, N, D).
         Returns:
             Scalar fp32 SIGReg test statistic (unweighted by lambda).
         """
-        D = e.size(-1)
-        device = e.device
+        D = z.size(-1)
+        device = z.device
         use_ddp = is_ddp_initialized()
         world_size = dist.get_world_size() if use_ddp else 1
 
-        if e.ndim == 3:
-            B, T, _ = e.shape
+        if z.ndim == 3:
+            B, T, _ = z.shape
             total_n = B * T
             # Target global N_eff = local_g * world_size ≈ group_size (LeJEPA B=256 regime)
             target_local_g = max(1, self.group_size // world_size)
@@ -213,13 +296,12 @@ class SIGReg(nn.Module):
             num_g = max(1, total_n // local_g)
             use_n = num_g * local_g
             # Transpose to (T, B, D) first so each group spans across all B sequences cleanly
-            x = e.transpose(0, 1).reshape(total_n, D)[:use_n].reshape(num_g, local_g, D).float()
-        elif e.ndim == 2:
-            x = e.unsqueeze(0).float()  # (1, N, D)
+            x = z.transpose(0, 1).reshape(total_n, D)[:use_n].reshape(num_g, local_g, D).float()
+        elif z.ndim == 2:
+            x = z.unsqueeze(0).float()  # (1, N, D)
         else:
-            # Arbitrary (*, N, D) -> flatten leading dims into groups
-            N = e.size(-2)
-            x = e.reshape(-1, N, D).float()
+            N = z.size(-2)
+            x = z.reshape(-1, N, D).float()
 
         num_groups = x.size(0)
 
@@ -246,45 +328,45 @@ class SIGReg(nn.Module):
 
 class ActionEncoder(nn.Module):
     """
-    Takes two consecutive token embeddings (e_t, e_{t+1}) and outputs a Gaussian
-    latent action posterior q(a_t | e_t, e_{t+1}) = N(mu, std^2) with KL divergence
-    against the standard normal prior N(0, I).
+    Takes two consecutive continuous encoder latents (z_t, z_{t+1}) and outputs a
+    Gaussian latent action posterior q(a_t | z_t, z_{t+1}) = N(mu, std^2) with KL
+    divergence against the standard normal prior N(0, I).
 
     Inputs are detached inside the action encoder so the KL term regularizes the
-    action bottleneck rather than collapsing the token embedding table `wte`.
+    action bottleneck rather than collapsing the encoder representations.
     """
     def __init__(self, config: WorldModelConfig):
         super().__init__()
-        self.n_embd = config.n_embd
+        self.latent_dim = config.latent_dim
         self.action_dim = config.action_dim
         self.free_bits = config.kl_free_bits
         hidden = config.idm_hidden
 
-        self.fc1 = Linear(2 * config.n_embd, hidden, bias=False)
+        self.fc1 = Linear(2 * config.latent_dim, hidden, bias=False)
         self.fc2 = Linear(hidden, hidden, bias=False)
         self.mu_head = Linear(hidden, config.action_dim, bias=False)
         self.logstd_head = Linear(hidden, config.action_dim, bias=False)
 
-    def _encode_params(self, e_curr: torch.Tensor, e_next: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        pair = torch.cat([e_curr.detach(), e_next.detach()], dim=-1)
+    def _encode_params(self, z_curr: torch.Tensor, z_next: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        pair = torch.cat([z_curr.detach(), z_next.detach()], dim=-1)
         h = F.silu(norm(self.fc1(pair)))
         h = F.silu(norm(self.fc2(h)))
         mu = self.mu_head(h)
         logstd = self.logstd_head(h).clamp(-6.0, 2.0)
         return mu, logstd
 
-    def encode_mean(self, e_curr: torch.Tensor, e_next: torch.Tensor) -> torch.Tensor:
+    def encode_mean(self, z_curr: torch.Tensor, z_next: torch.Tensor) -> torch.Tensor:
         """Deterministic posterior mean action (used for context prefill during planning)."""
-        mu, _ = self._encode_params(e_curr, e_next)
+        mu, _ = self._encode_params(z_curr, z_next)
         return mu
 
     def forward(
         self,
-        e_curr: torch.Tensor,
-        e_next: torch.Tensor,
+        z_curr: torch.Tensor,
+        z_next: torch.Tensor,
         sample: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        mu, logstd = self._encode_params(e_curr, e_next)
+        mu, logstd = self._encode_params(z_curr, z_next)
         mu32 = mu.float()
         logstd32 = logstd.float()
         std32 = torch.exp(logstd32)
@@ -305,27 +387,27 @@ class ActionEncoder(nn.Module):
 
 
 # -----------------------------------------------------------------------------
-# Nanochat Original GPT Transformer Body with AdaLN Action Conditioning
+# Shared Nanochat Transformer Building Blocks
 
 class WorldCausalSelfAttention(nn.Module):
     """
     Nanochat original Causal Self-Attention (RoPE, QK-norm * 1.2, GQA, FA3/SDPA)
     supporting both training and differentiable functional KV-cache rollouts.
     """
-    def __init__(self, config: WorldModelConfig, layer_idx: int):
+    def __init__(self, n_embd: int, n_head: int, n_kv_head: int, layer_idx: int):
         super().__init__()
         self.layer_idx = layer_idx
-        self.n_head = config.n_head
-        self.n_kv_head = config.n_kv_head
-        self.n_embd = config.n_embd
-        self.head_dim = self.n_embd // self.n_head
-        assert self.n_embd % self.n_head == 0
-        assert self.n_kv_head <= self.n_head and self.n_head % self.n_kv_head == 0
+        self.n_head = n_head
+        self.n_kv_head = n_kv_head
+        self.n_embd = n_embd
+        self.head_dim = n_embd // n_head
+        assert n_embd % n_head == 0
+        assert n_kv_head <= n_head and n_head % n_kv_head == 0
 
-        self.c_q = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
-        self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
-        self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
-        self.c_proj = Linear(self.n_embd, self.n_embd, bias=False)
+        self.c_q = Linear(n_embd, n_head * self.head_dim, bias=False)
+        self.c_k = Linear(n_embd, n_kv_head * self.head_dim, bias=False)
+        self.c_v = Linear(n_embd, n_kv_head * self.head_dim, bias=False)
+        self.c_proj = Linear(n_embd, n_embd, bias=False)
 
     def forward(
         self,
@@ -372,13 +454,32 @@ class WorldCausalSelfAttention(nn.Module):
 
 class WorldMLP(nn.Module):
     """Nanochat original ReLU^2 MLP."""
-    def __init__(self, config: WorldModelConfig):
+    def __init__(self, n_embd: int):
         super().__init__()
-        self.c_fc = Linear(config.n_embd, 4 * config.n_embd, bias=False)
-        self.c_proj = Linear(4 * config.n_embd, config.n_embd, bias=False)
+        self.c_fc = Linear(n_embd, 4 * n_embd, bias=False)
+        self.c_proj = Linear(4 * n_embd, n_embd, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.c_proj(F.relu(self.c_fc(x)).square())
+
+
+class StandardBlock(nn.Module):
+    """Standard Nanochat causal Transformer block (used by Encoder & Decoder)."""
+    def __init__(self, n_embd: int, n_head: int, n_kv_head: int, layer_idx: int):
+        super().__init__()
+        self.attn = WorldCausalSelfAttention(n_embd, n_head, n_kv_head, layer_idx)
+        self.mlp = WorldMLP(n_embd)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos_sin: tuple[torch.Tensor, torch.Tensor],
+        window_size: tuple[int, int],
+    ) -> torch.Tensor:
+        attn_out, _ = self.attn(norm(x), cos_sin, window_size)
+        x = x + attn_out
+        x = x + self.mlp(norm(x))
+        return x
 
 
 class AdaLN(nn.Module):
@@ -395,12 +496,12 @@ class AdaLN(nn.Module):
 
 
 class WorldBlock(nn.Module):
-    """Nanochat Transformer block conditioned on action via AdaLN."""
-    def __init__(self, config: WorldModelConfig, layer_idx: int):
+    """Nanochat Transformer block conditioned on latent action via AdaLN."""
+    def __init__(self, n_embd: int, n_head: int, n_kv_head: int, action_dim: int, layer_idx: int):
         super().__init__()
-        self.attn = WorldCausalSelfAttention(config, layer_idx)
-        self.mlp = WorldMLP(config)
-        self.ada = AdaLN(config.action_dim, config.n_embd)
+        self.attn = WorldCausalSelfAttention(n_embd, n_head, n_kv_head, layer_idx)
+        self.mlp = WorldMLP(n_embd)
+        self.ada = AdaLN(action_dim, n_embd)
 
     def forward(self, x, action, cos_sin, window_size, past_kv=None, use_cache=False):
         shift_a, scale_a, gate_a, shift_m, scale_m, gate_m = self.ada(action)
@@ -412,92 +513,148 @@ class WorldBlock(nn.Module):
         return x, new_kv
 
 
-class CausalEmbeddingTransformer(nn.Module):
-    """
-    Nanochat GPT-style causal Transformer adapted for Large Embedding Prediction
-    with Adaptive Layer Norm (AdaLN) action conditioning.
+# -----------------------------------------------------------------------------
+# 1. Causal Text Encoder (tokens -> continuous contextual latents)
 
-    Takes current token embedding sequence e_in (B, T, D) and actions a_in (B, T, D_a)
-    and predicts the next token embeddings e_hat (B, T, D).
+class CausalTextEncoder(nn.Module):
     """
-    def __init__(self, config: WorldModelConfig):
+    Causal self-attention Transformer encoder (~1/8 size of the main Transformer).
+    Maps discrete BPE token sequences (B, T) into continuous contextual latent
+    representations z (B, T, latent_dim) regularized by SIGReg.
+    """
+    def __init__(self, config: WorldModelConfig, padded_vocab_size: int):
         super().__init__()
         self.config = config
-        self.window_sizes = self._compute_window_sizes(config)
+        self.n_layer = config.enc_n_layer
+        self.n_embd = config.enc_n_embd
+        self.n_head = config.enc_n_head
+        self.n_kv_head = config.enc_n_kv_head
+        self.latent_dim = config.latent_dim
+        self.smear_channels = min(24, self.n_embd)
+        self.window_sizes = _compute_window_sizes(config.window_pattern, config.sequence_len, self.n_layer)
 
-        self.h = nn.ModuleList([WorldBlock(config, i) for i in range(config.n_layer)])
-        self.final_ada = Linear(config.action_dim, 2 * config.n_embd, bias=False)
-        self.pred_head = Linear(config.n_embd, config.n_embd, bias=False)
+        self.wte = nn.Embedding(padded_vocab_size, self.n_embd)
+        self.h = nn.ModuleList([
+            StandardBlock(self.n_embd, self.n_head, self.n_kv_head, i)
+            for i in range(self.n_layer)
+        ])
+        # Unconstrained linear projection after final norm so z can match SIGReg's N(0, I)
+        self.out_proj = Linear(self.n_embd, self.latent_dim, bias=False)
 
-        # Nanochat original per-layer scalars, smear, and mid-layer backout
-        self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))
-        self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))
-        self.smear_gate = Linear(24, 1, bias=False)
+        self.resid_lambdas = nn.Parameter(torch.ones(self.n_layer))
+        self.x0_lambdas = nn.Parameter(torch.zeros(self.n_layer))
+        self.smear_gate = Linear(self.smear_channels, 1, bias=False)
         self.smear_lambda = nn.Parameter(torch.zeros(1))
         self.backout_lambda = nn.Parameter(0.2 * torch.ones(1))
 
         self.rotary_seq_len = config.sequence_len * 4
-        head_dim = config.n_embd // config.n_head
-        cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
+        head_dim = self.n_embd // self.n_head
+        cos, sin = _precompute_rotary_embeddings(self.rotary_seq_len, head_dim, device=self.wte.weight.device)
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
 
-    @staticmethod
-    def _compute_window_sizes(config: WorldModelConfig):
-        pattern = config.window_pattern.upper()
-        assert all(c in "SL" for c in pattern), f"Invalid window_pattern: {pattern}. Use only S and L."
-        long_window = config.sequence_len
-        short_window = max(64, -(-long_window // 4 // 128) * 128)
-        char_to_window = {"L": (long_window, 0), "S": (short_window, 0)}
-        window_sizes = [char_to_window[pattern[i % len(pattern)]] for i in range(config.n_layer)]
-        window_sizes[-1] = (long_window, 0)
-        return window_sizes
+    def forward(self, token_ids: torch.Tensor) -> torch.Tensor:
+        B, T = token_ids.shape
+        assert T <= self.cos.size(1), f"Sequence length {T} exceeds encoder rotary cache {self.cos.size(1)}"
+        cos_sin = (self.cos[:, :T], self.sin[:, :T])
 
-    def _precompute_rotary_embeddings(self, seq_len: int, head_dim: int, base: float = 100000.0, device=None):
-        if device is None:
-            device = self.pred_head.weight.device
-        channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
-        inv_freq = 1.0 / (base ** (channel_range / head_dim))
-        t = torch.arange(seq_len, dtype=torch.float32, device=device)
-        freqs = torch.outer(t, inv_freq)
-        cos = freqs.cos().to(COMPUTE_DTYPE)[None, :, None, :]
-        sin = freqs.sin().to(COMPUTE_DTYPE)[None, :, None, :]
-        return cos, sin
+        x = norm(self.wte(token_ids).to(COMPUTE_DTYPE))
+        if T > 1:
+            gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :self.smear_channels]))
+            x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
+
+        x0 = x
+        backout_layer = self.n_layer // 2
+        x_backout = None
+        for i, block in enumerate(self.h):
+            x = self.resid_lambdas[i].to(x.dtype) * x + self.x0_lambdas[i].to(x.dtype) * x0
+            x = block(x, cos_sin, self.window_sizes[i])
+            if i == backout_layer:
+                x_backout = x
+
+        if x_backout is not None:
+            x = x - self.backout_lambda.to(x.dtype) * x_backout
+        x = norm(x)
+        return self.out_proj(x)
+
+
+# -----------------------------------------------------------------------------
+# 2. Main Transformer Body (Causal Latent World Model with AdaLN Action Conditioning)
+
+class CausalLatentTransformer(nn.Module):
+    """
+    Main Nanochat GPT-style causal Transformer conditioned on latent actions a_t
+    via Adaptive Layer Norm (AdaLN).
+
+    Takes current continuous latent sequence z_in (B, T, latent_dim) and actions
+    a_in (B, T, action_dim) and predicts next continuous latents z_hat (B, T, latent_dim).
+    """
+    def __init__(self, config: WorldModelConfig):
+        super().__init__()
+        self.config = config
+        self.n_layer = config.n_layer
+        self.n_embd = config.n_embd
+        self.n_head = config.n_head
+        self.n_kv_head = config.n_kv_head
+        self.latent_dim = config.latent_dim
+        self.smear_channels = min(24, self.n_embd)
+        self.window_sizes = _compute_window_sizes(config.window_pattern, config.sequence_len, self.n_layer)
+
+        self.in_proj = Linear(self.latent_dim, self.n_embd, bias=False)
+        self.h = nn.ModuleList([
+            WorldBlock(self.n_embd, self.n_head, self.n_kv_head, config.action_dim, i)
+            for i in range(self.n_layer)
+        ])
+        self.final_ada = Linear(config.action_dim, 2 * self.n_embd, bias=False)
+        self.pred_head = Linear(self.n_embd, self.latent_dim, bias=False)
+
+        # Nanochat original per-layer scalars, smear, and mid-layer backout
+        self.resid_lambdas = nn.Parameter(torch.ones(self.n_layer))
+        self.x0_lambdas = nn.Parameter(torch.zeros(self.n_layer))
+        self.smear_gate = Linear(self.smear_channels, 1, bias=False)
+        self.smear_lambda = nn.Parameter(torch.zeros(1))
+        self.backout_lambda = nn.Parameter(0.2 * torch.ones(1))
+
+        self.rotary_seq_len = config.sequence_len * 4
+        head_dim = self.n_embd // self.n_head
+        cos, sin = _precompute_rotary_embeddings(self.rotary_seq_len, head_dim, device=self.pred_head.weight.device)
+        self.register_buffer("cos", cos, persistent=False)
+        self.register_buffer("sin", sin, persistent=False)
 
     def forward(
         self,
-        e_in: torch.Tensor,
+        z_in: torch.Tensor,
         a_in: torch.Tensor,
         cache: Optional[RolloutCache] = None,
         use_cache: bool = False,
     ):
-        B, T, _ = e_in.shape
+        B, T, _ = z_in.shape
         past_kv = None if cache is None else cache.kv
         T0 = 0 if past_kv is None else past_kv[0][0].size(1)
         assert T0 + T <= self.cos.size(1), f"Sequence length {T0 + T} exceeds rotary cache {self.cos.size(1)}"
         cos_sin = (self.cos[:, T0:T0 + T], self.sin[:, T0:T0 + T])
 
         a = a_in.to(COMPUTE_DTYPE)
-        x = norm(e_in.to(COMPUTE_DTYPE))
+        x = norm(self.in_proj(z_in.to(COMPUTE_DTYPE)))
         x_last_pre_smear = x[:, -1:, :]
 
-        # Nanochat smear: mix previous normalized embedding into current position
+        # Nanochat smear: mix previous normalized hidden state into current position
         if cache is None:
             if T > 1:
-                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
+                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :self.smear_channels]))
                 x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
         else:
             prev_x = cache.prev_x
             if T == 1:
-                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, :, :24]))
+                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, :, :self.smear_channels]))
                 x = x + gate * prev_x
             else:
                 x_prev_all = torch.cat([prev_x, x[:, :-1]], dim=1)
-                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, :, :24]))
+                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, :, :self.smear_channels]))
                 x = x + gate * x_prev_all
 
         x0 = x
-        backout_layer = self.config.n_layer // 2
+        backout_layer = self.n_layer // 2
         x_backout = None
         new_kv = [] if use_cache else None
 
@@ -514,30 +671,95 @@ class CausalEmbeddingTransformer(nn.Module):
             x = x - self.backout_lambda.to(x.dtype) * x_backout
         shift_f, scale_f = self.final_ada(a).chunk(2, dim=-1)
         x = norm(x) * (1.0 + scale_f) + shift_f
-        e_pred = self.pred_head(x)
+        z_pred = self.pred_head(x)
 
         if use_cache:
-            return e_pred, RolloutCache(kv=new_kv, prev_x=x_last_pre_smear)
-        return e_pred
+            return z_pred, RolloutCache(kv=new_kv, prev_x=x_last_pre_smear)
+        return z_pred
 
 
 # -----------------------------------------------------------------------------
-# Full Large Embedding World Model
+# 3. Causal Text Decoder (continuous latents -> discrete token logits)
 
-class EmbeddingWorldModel(nn.Module):
+class CausalTextDecoder(nn.Module):
     """
-    Nanochat + Large Embedding Transformer (LeT) + Latent-Action World Model.
+    Causal self-attention Transformer decoder (same size as CausalTextEncoder)
+    sitting on top of the main Transformer predictor.
 
-    Forward flow:
-      token_ids -> wte -> e (B, T+1, D)
-      e_curr = e[:, :-1], e_next = e[:, 1:]
-      a_t ~ ActionEncoder(sg(e_curr), sg(e_next))
-      e_hat_{t+1} = CausalEmbeddingTransformer(e_curr, a_t)   [AdaLN conditioned]
+    Takes continuous latent representations (B, T, latent_dim) and decodes them
+    back into discrete BPE token logits (B, T, vocab_size).
+    """
+    def __init__(self, config: WorldModelConfig, padded_vocab_size: int):
+        super().__init__()
+        self.config = config
+        self.n_layer = config.enc_n_layer
+        self.n_embd = config.enc_n_embd
+        self.n_head = config.enc_n_head
+        self.n_kv_head = config.enc_n_kv_head
+        self.latent_dim = config.latent_dim
+        self.smear_channels = min(24, self.n_embd)
+        self.window_sizes = _compute_window_sizes(config.window_pattern, config.sequence_len, self.n_layer)
 
-    ONLY THREE LOSSES:
-      1. MSE prediction loss (NO stop-grad on e_curr or e_next)
-      2. SIGReg (LeJEPA Epps-Pulley sliced Gaussian regularizer, weight 0.05)
-      3. KL divergence on action posterior (weight 5e-3)
+        self.in_proj = Linear(self.latent_dim, self.n_embd, bias=False)
+        self.h = nn.ModuleList([
+            StandardBlock(self.n_embd, self.n_head, self.n_kv_head, i)
+            for i in range(self.n_layer)
+        ])
+        self.lm_head = Linear(self.n_embd, padded_vocab_size, bias=False)
+
+        self.resid_lambdas = nn.Parameter(torch.ones(self.n_layer))
+        self.x0_lambdas = nn.Parameter(torch.zeros(self.n_layer))
+        self.smear_gate = Linear(self.smear_channels, 1, bias=False)
+        self.smear_lambda = nn.Parameter(torch.zeros(1))
+        self.backout_lambda = nn.Parameter(0.2 * torch.ones(1))
+
+        self.rotary_seq_len = config.sequence_len * 4
+        head_dim = self.n_embd // self.n_head
+        cos, sin = _precompute_rotary_embeddings(self.rotary_seq_len, head_dim, device=self.lm_head.weight.device)
+        self.register_buffer("cos", cos, persistent=False)
+        self.register_buffer("sin", sin, persistent=False)
+
+    def forward(self, z_seq: torch.Tensor) -> torch.Tensor:
+        B, T, _ = z_seq.shape
+        assert T <= self.cos.size(1), f"Sequence length {T} exceeds decoder rotary cache {self.cos.size(1)}"
+        cos_sin = (self.cos[:, :T], self.sin[:, :T])
+
+        x = norm(self.in_proj(z_seq.to(COMPUTE_DTYPE)))
+        if T > 1:
+            gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :self.smear_channels]))
+            x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
+
+        x0 = x
+        backout_layer = self.n_layer // 2
+        x_backout = None
+        for i, block in enumerate(self.h):
+            x = self.resid_lambdas[i].to(x.dtype) * x + self.x0_lambdas[i].to(x.dtype) * x0
+            x = block(x, cos_sin, self.window_sizes[i])
+            if i == backout_layer:
+                x_backout = x
+
+        if x_backout is not None:
+            x = x - self.backout_lambda.to(x.dtype) * x_backout
+        x = norm(x)
+        logits = self.lm_head(x)[..., :self.config.vocab_size].float()
+        if self.config.logit_softcap > 0.0:
+            cap = self.config.logit_softcap
+            logits = cap * torch.tanh(logits / cap)
+        return logits
+
+
+# -----------------------------------------------------------------------------
+# Full Continuous Latent-Space Language World Model
+
+class LatentWorldModel(nn.Module):
+    """
+    Continuous Latent-Space Language World Model (LLWM):
+
+      token_ids (B, T+1) -> CausalTextEncoder -> z (B, T+1, D_z)  [SIGReg on z]
+      z_curr = z[:, :-1], z_next = z[:, 1:]
+      a_t ~ ActionEncoder(sg(z_curr), sg(z_next))                 [KL on a_t]
+      z_hat_{t+1} = CausalLatentTransformer(z_curr, a_t)          [MSE(z_hat, z_next)]
+      logits = CausalTextDecoder(z_hat_{t+1})                     [CE(logits, y) end-to-end]
     """
     def __init__(self, config: WorldModelConfig, pad_vocab_size_to: int = 64):
         super().__init__()
@@ -547,9 +769,10 @@ class EmbeddingWorldModel(nn.Module):
             print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab} for efficiency")
         self.padded_vocab_size = padded_vocab
 
-        self.wte = nn.Embedding(padded_vocab, config.n_embd)
+        self.encoder = CausalTextEncoder(config, padded_vocab)
         self.action_encoder = ActionEncoder(config)
-        self.predictor = CausalEmbeddingTransformer(config)
+        self.predictor = CausalLatentTransformer(config)
+        self.decoder = CausalTextDecoder(config, padded_vocab)
         self.sigreg = SIGReg(
             num_slices=config.sigreg_num_slices,
             num_knots=config.sigreg_num_knots,
@@ -558,111 +781,154 @@ class EmbeddingWorldModel(nn.Module):
             slice_chunk=config.sigreg_slice_chunk,
         )
 
-    @torch.no_grad()
-    def init_weights(self):
-        """Initialize all weights and non-persistent buffers (safe after meta-device to_empty)."""
-        # 1. Token embedding table initialized to N(0, I) to match SIGReg's isotropic Gaussian target
-        nn.init.normal_(self.wte.weight, mean=0.0, std=1.0)
-
-        # 2. Action Encoder (IDM)
-        s_idm = (3.0 ** 0.5) * (self.config.idm_hidden ** -0.5)
-        nn.init.uniform_(self.action_encoder.fc1.weight, -s_idm, s_idm)
-        nn.init.uniform_(self.action_encoder.fc2.weight, -s_idm, s_idm)
-        nn.init.normal_(self.action_encoder.mu_head.weight, mean=0.0, std=0.02)
-        nn.init.normal_(self.action_encoder.logstd_head.weight, mean=0.0, std=0.02)
-
-        # 3. Main Transformer Body (Nanochat original init scheme + near-zero AdaLN init)
-        n_embd = self.config.n_embd
+    @staticmethod
+    def _init_standard_transformer(module: nn.Module, n_embd: int, n_layer: int):
         s = (3.0 ** 0.5) * (n_embd ** -0.5)
-        nn.init.normal_(self.predictor.pred_head.weight, mean=0.0, std=0.02)
-
-        for block in self.predictor.h:
+        for block in module.h:
             nn.init.uniform_(block.attn.c_q.weight, -s, s)
             nn.init.uniform_(block.attn.c_k.weight, -s, s)
             nn.init.uniform_(block.attn.c_v.weight, -s, s)
             nn.init.zeros_(block.attn.c_proj.weight)
             nn.init.uniform_(block.mlp.c_fc.weight, -s * 0.4, s * 0.4)
             nn.init.zeros_(block.mlp.c_proj.weight)
-            # Near-zero AdaLN init: starts near identity while giving clean gradients to ActionEncoder
+        for i in range(n_layer):
+            module.resid_lambdas.data[i] = 1.15 - (0.10 * i / max(n_layer - 1, 1))
+            module.x0_lambdas.data[i] = 0.20 - (0.15 * i / max(n_layer - 1, 1))
+        nn.init.zeros_(module.smear_lambda)
+        nn.init.constant_(module.backout_lambda, 0.2)
+        nn.init.uniform_(module.smear_gate.weight, 0.0, 0.02)
+
+    @torch.no_grad()
+    def init_weights(self):
+        """Initialize all weights and non-persistent buffers (safe after meta-device to_empty)."""
+        cfg = self.config
+        device = self.encoder.wte.weight.device
+
+        # 1. Causal Text Encoder
+        nn.init.normal_(self.encoder.wte.weight, mean=0.0, std=0.8)
+        self._init_standard_transformer(self.encoder, cfg.enc_n_embd, cfg.enc_n_layer)
+        # Unit-variance projection after RMSNorm -> z starts near N(0, I) to match SIGReg
+        nn.init.normal_(self.encoder.out_proj.weight, mean=0.0, std=cfg.enc_n_embd ** -0.5)
+        enc_hd = cfg.enc_n_embd // cfg.enc_n_head
+        enc_cos, enc_sin = _precompute_rotary_embeddings(self.encoder.rotary_seq_len, enc_hd, device=device)
+        self.encoder.cos = enc_cos
+        self.encoder.sin = enc_sin
+
+        # 2. Action Encoder (IDM)
+        s_idm = (3.0 ** 0.5) * (cfg.idm_hidden ** -0.5)
+        nn.init.uniform_(self.action_encoder.fc1.weight, -s_idm, s_idm)
+        nn.init.uniform_(self.action_encoder.fc2.weight, -s_idm, s_idm)
+        nn.init.normal_(self.action_encoder.mu_head.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.action_encoder.logstd_head.weight, mean=0.0, std=0.02)
+
+        # 3. Main Transformer Predictor Body (Nanochat init + near-zero AdaLN init)
+        s_in = (3.0 ** 0.5) * (cfg.latent_dim ** -0.5)
+        nn.init.uniform_(self.predictor.in_proj.weight, -s_in, s_in)
+        nn.init.normal_(self.predictor.pred_head.weight, mean=0.0, std=cfg.n_embd ** -0.5)
+        self._init_standard_transformer(self.predictor, cfg.n_embd, cfg.n_layer)
+        for block in self.predictor.h:
             nn.init.normal_(block.ada.proj.weight, mean=0.0, std=1e-3)
         nn.init.normal_(self.predictor.final_ada.weight, mean=0.0, std=1e-3)
+        main_hd = cfg.n_embd // cfg.n_head
+        pred_cos, pred_sin = _precompute_rotary_embeddings(self.predictor.rotary_seq_len, main_hd, device=device)
+        self.predictor.cos = pred_cos
+        self.predictor.sin = pred_sin
 
-        n_layer = self.config.n_layer
-        for i in range(n_layer):
-            self.predictor.resid_lambdas.data[i] = 1.15 - (0.10 * i / max(n_layer - 1, 1))
-            self.predictor.x0_lambdas.data[i] = 0.20 - (0.15 * i / max(n_layer - 1, 1))
-        nn.init.zeros_(self.predictor.smear_lambda)
-        nn.init.constant_(self.predictor.backout_lambda, 0.2)
-        nn.init.uniform_(self.predictor.smear_gate.weight, 0.0, 0.02)
+        # 4. Causal Text Decoder (same size as Encoder)
+        nn.init.uniform_(self.decoder.in_proj.weight, -s_in, s_in)
+        self._init_standard_transformer(self.decoder, cfg.enc_n_embd, cfg.enc_n_layer)
+        nn.init.normal_(self.decoder.lm_head.weight, mean=0.0, std=0.001)
+        dec_cos, dec_sin = _precompute_rotary_embeddings(self.decoder.rotary_seq_len, enc_hd, device=device)
+        self.decoder.cos = dec_cos
+        self.decoder.sin = dec_sin
 
-        device = self.wte.weight.device
-        head_dim = self.config.n_embd // self.config.n_head
-        cos, sin = self.predictor._precompute_rotary_embeddings(
-            self.predictor.rotary_seq_len, head_dim, device=device
-        )
-        self.predictor.cos = cos
-        self.predictor.sin = sin
-
-        # 4. SIGReg quadrature buffers
+        # 5. SIGReg quadrature buffers
         self.sigreg.reset_buffers(device=device)
 
         # Cast embeddings to COMPUTE_DTYPE (except fp16 where GradScaler expects fp32)
         if COMPUTE_DTYPE != torch.float16:
-            self.wte.to(dtype=COMPUTE_DTYPE)
+            self.encoder.wte.to(dtype=COMPUTE_DTYPE)
 
     def get_device(self) -> torch.device:
-        return self.wte.weight.device
+        return self.encoder.wte.weight.device
+
+    @staticmethod
+    def _scalar_count(mod: nn.Module) -> int:
+        return (
+            mod.resid_lambdas.numel()
+            + mod.x0_lambdas.numel()
+            + mod.smear_gate.weight.numel()
+            + mod.smear_lambda.numel()
+            + mod.backout_lambda.numel()
+        )
 
     def num_scaling_params(self) -> dict[str, int]:
-        wte_params = sum(p.numel() for p in self.wte.parameters())
+        enc_wte = sum(p.numel() for p in self.encoder.wte.parameters())
+        enc_matrices = sum(p.numel() for block in self.encoder.h for p in block.parameters())
+        enc_proj = sum(p.numel() for p in self.encoder.out_proj.parameters())
+        enc_scalars = self._scalar_count(self.encoder)
+        enc_total = enc_wte + enc_matrices + enc_proj + enc_scalars
+
         action_params = sum(p.numel() for p in self.action_encoder.parameters())
-        transformer_matrices = sum(
+
+        pred_in = sum(p.numel() for p in self.predictor.in_proj.parameters())
+        pred_matrices = sum(
             p.numel()
             for block in self.predictor.h
             for p in (*block.attn.parameters(), *block.mlp.parameters())
         )
-        transformer_ada = (
+        pred_ada = (
             sum(p.numel() for block in self.predictor.h for p in block.ada.parameters())
             + sum(p.numel() for p in self.predictor.final_ada.parameters())
         )
         pred_head = sum(p.numel() for p in self.predictor.pred_head.parameters())
-        scalars = (
-            self.predictor.resid_lambdas.numel()
-            + self.predictor.x0_lambdas.numel()
-            + self.predictor.smear_gate.weight.numel()
-            + self.predictor.smear_lambda.numel()
-            + self.predictor.backout_lambda.numel()
-        )
-        transformer_total = transformer_matrices + transformer_ada + pred_head + scalars
-        total = wte_params + action_params + transformer_total
+        pred_scalars = self._scalar_count(self.predictor)
+        pred_total = pred_in + pred_matrices + pred_ada + pred_head + pred_scalars
+
+        dec_in = sum(p.numel() for p in self.decoder.in_proj.parameters())
+        dec_matrices = sum(p.numel() for block in self.decoder.h for p in block.parameters())
+        dec_lm_head = sum(p.numel() for p in self.decoder.lm_head.parameters())
+        dec_scalars = self._scalar_count(self.decoder)
+        dec_total = dec_in + dec_matrices + dec_lm_head + dec_scalars
+
+        total = enc_total + action_params + pred_total + dec_total
         assert total == sum(p.numel() for p in self.parameters()), "Parameter count mismatch"
         return {
-            "wte": wte_params,
+            "encoder_wte": enc_wte,
+            "encoder_matrices": enc_matrices,
+            "encoder_proj": enc_proj,
+            "encoder_total": enc_total,
             "action_encoder": action_params,
-            "transformer_matrices": transformer_matrices,
-            "transformer_ada": transformer_ada,
-            "pred_head": pred_head,
-            "scalars": scalars,
-            "transformer_total": transformer_total,
+            "predictor_matrices": pred_matrices,
+            "predictor_ada": pred_ada,
+            "predictor_proj": pred_in + pred_head,
+            "predictor_total": pred_total,
+            "decoder_matrices": dec_matrices,
+            "decoder_lm_head": dec_lm_head,
+            "decoder_proj": dec_in,
+            "decoder_total": dec_total,
+            "scalars": enc_scalars + pred_scalars + dec_scalars,
             "total": total,
         }
 
     def estimate_flops(self) -> float:
-        """Estimated training FLOPs (fwd+bwd) per token for the Transformer + ActionEncoder."""
-        h = self.config.n_head
-        q = self.config.n_embd // self.config.n_head
+        """Estimated training FLOPs (fwd+bwd) per token across Encoder, Predictor, Decoder, and ActionEncoder."""
         t = self.config.sequence_len
         attn_flops = 0
-        for window, _ in self.predictor.window_sizes:
-            eff_seq = t if window < 0 else min(window, t)
-            attn_flops += 12 * h * q * eff_seq
+        for mod in (self.encoder, self.predictor, self.decoder):
+            h = mod.n_head
+            q = mod.n_embd // mod.n_head
+            for window, _ in mod.window_sizes:
+                eff_seq = t if window < 0 else min(window, t)
+                attn_flops += 12 * h * q * eff_seq
         matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, Linear))
         return float(6 * matmul_params + attn_flops)
 
     def setup_optimizer(
         self,
         matrix_lr: float = 0.02,
-        embedding_lr: float = 0.005,
+        embedding_lr: float = 0.2,
+        unembedding_lr: float = 0.004,
         action_lr: float = 0.002,
         head_lr: float = 0.004,
         scalar_lr: float = 0.5,
@@ -670,44 +936,62 @@ class EmbeddingWorldModel(nn.Module):
     ) -> MuonAdamW:
         """
         Configure Nanochat's MuonAdamW optimizer:
-        - Main Transformer 2D block matrices (attn + mlp) -> Muon (stacked by shape)
-        - Token embeddings `wte`, ActionEncoder, AdaLN, pred_head, scalars -> AdamW
+        - All 2D Transformer block matrices (attn + mlp across Encoder, Predictor, Decoder) -> Muon (stacked by shape)
+        - Token embeddings `encoder.wte`, `decoder.lm_head`, projections, ActionEncoder, AdaLN, scalars -> AdamW
         """
-        model_dim = self.config.n_embd
-        dmodel_lr_scale = (model_dim / 768) ** -0.5
-        print0(f"Scaling AdamW LRs by (d_model/768)^-0.5 = {dmodel_lr_scale:.6f}")
+        main_lr_scale = (self.config.n_embd / 768) ** -0.5
+        enc_lr_scale = (self.config.enc_n_embd / 768) ** -0.5
+        print0(
+            f"Scaling AdamW LRs by (d_main/768)^-0.5 = {main_lr_scale:.6f}, "
+            f"(d_enc/768)^-0.5 = {enc_lr_scale:.6f}"
+        )
 
-        matrix_params = [
-            p
-            for block in self.predictor.h
-            for p in (*block.attn.parameters(), *block.mlp.parameters())
-        ]
+        # Muon 2D Transformer block matrices (Encoder + Predictor + Decoder)
+        matrix_params = (
+            [p for block in self.encoder.h for p in block.parameters()]
+            + [
+                p
+                for block in self.predictor.h
+                for p in (*block.attn.parameters(), *block.mlp.parameters())
+            ]
+            + [p for block in self.decoder.h for p in block.parameters()]
+        )
+
+        # AdamW parameter groups
+        wte_params = list(self.encoder.wte.parameters())
+        enc_out_params = list(self.encoder.out_proj.parameters())
+        lm_head_params = list(self.decoder.lm_head.parameters())
+        dec_in_params = list(self.decoder.in_proj.parameters())
+        action_params = list(self.action_encoder.parameters())
         ada_params = [
             p for block in self.predictor.h for p in block.ada.parameters()
         ] + list(self.predictor.final_ada.parameters())
-        head_params = list(self.predictor.pred_head.parameters())
-        wte_params = list(self.wte.parameters())
-        action_params = list(self.action_encoder.parameters())
-        resid_params = [self.predictor.resid_lambdas]
-        x0_params = [self.predictor.x0_lambdas]
+        pred_proj_params = list(self.predictor.in_proj.parameters()) + list(self.predictor.pred_head.parameters())
+
+        resid_params = [self.encoder.resid_lambdas, self.predictor.resid_lambdas, self.decoder.resid_lambdas]
+        x0_params = [self.encoder.x0_lambdas, self.predictor.x0_lambdas, self.decoder.x0_lambdas]
         smear_params = [
-            self.predictor.smear_gate.weight,
-            self.predictor.smear_lambda,
-            self.predictor.backout_lambda,
+            self.encoder.smear_gate.weight, self.encoder.smear_lambda, self.encoder.backout_lambda,
+            self.predictor.smear_gate.weight, self.predictor.smear_lambda, self.predictor.backout_lambda,
+            self.decoder.smear_gate.weight, self.decoder.smear_lambda, self.decoder.backout_lambda,
         ]
 
         total_grouped = (
-            len(matrix_params) + len(ada_params) + len(head_params) + len(wte_params)
-            + len(action_params) + len(resid_params) + len(x0_params) + len(smear_params)
+            len(matrix_params) + len(wte_params) + len(enc_out_params) + len(lm_head_params)
+            + len(dec_in_params) + len(action_params) + len(ada_params) + len(pred_proj_params)
+            + len(resid_params) + len(x0_params) + len(smear_params)
         )
         assert total_grouped == len(list(self.parameters())), "Optimizer parameter grouping mismatch"
 
         param_groups = [
-            # wte is regulated to N(0, I) by SIGReg (weight_decay=0 avoids fighting SIGReg's variance)
-            dict(kind="adamw", params=wte_params, lr=embedding_lr * dmodel_lr_scale, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.0),
-            dict(kind="adamw", params=action_params, lr=action_lr * dmodel_lr_scale, betas=(0.9, 0.95), eps=1e-10, weight_decay=0.01),
-            dict(kind="adamw", params=ada_params, lr=head_lr * dmodel_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
-            dict(kind="adamw", params=head_params, lr=head_lr * dmodel_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
+            dict(kind="adamw", params=wte_params, lr=embedding_lr * enc_lr_scale, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.001),
+            # encoder.out_proj is regulated to N(0, I) by SIGReg (weight_decay=0 avoids fighting SIGReg's variance)
+            dict(kind="adamw", params=enc_out_params, lr=head_lr * enc_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.0),
+            dict(kind="adamw", params=lm_head_params, lr=unembedding_lr * enc_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
+            dict(kind="adamw", params=dec_in_params, lr=head_lr * enc_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
+            dict(kind="adamw", params=action_params, lr=action_lr * enc_lr_scale, betas=(0.9, 0.95), eps=1e-10, weight_decay=0.01),
+            dict(kind="adamw", params=ada_params, lr=head_lr * main_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
+            dict(kind="adamw", params=pred_proj_params, lr=head_lr * main_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
             dict(kind="adamw", params=resid_params, lr=scalar_lr * 0.01, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.05),
             dict(kind="adamw", params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),
             dict(kind="adamw", params=smear_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
@@ -735,52 +1019,17 @@ class EmbeddingWorldModel(nn.Module):
         return optimizer
 
     def encode(self, token_ids: torch.Tensor) -> torch.Tensor:
-        """Map discrete token IDs (B, T) -> continuous embeddings (B, T, D) via `wte`."""
-        return self.wte(token_ids).to(COMPUTE_DTYPE)
+        """Encode discrete token IDs (B, T) -> continuous contextual latents (B, T, latent_dim)."""
+        return self.encoder(token_ids)
+
+    def decode(self, z_seq: torch.Tensor) -> torch.Tensor:
+        """Decode continuous latents (B, T, latent_dim) -> token logits (B, T, vocab_size)."""
+        return self.decoder(z_seq)
 
     @torch.no_grad()
-    def readout(
-        self,
-        e_seq: torch.Tensor,
-        metric: Optional[str] = None,
-        chunk_size: int = 512,
-    ) -> torch.Tensor:
-        """
-        Large Embedding Transformer (LeT) text readout (outside the model & loss):
-        Finds the closest token in `wte.weight[:vocab_size]` for every embedding vector.
-
-        Args:
-            e_seq: Tensor of shape (..., D).
-            metric: 'l2' (negative squared Euclidean distance, exact for MSE) or 'cosine'.
-            chunk_size: Number of positions scored per matmul chunk to bound VRAM.
-        Returns:
-            LongTensor of token IDs with shape e_seq.shape[:-1].
-        """
-        use_metric = self.config.readout_metric if metric is None else metric
-        orig_shape = e_seq.shape[:-1]
-        D = e_seq.size(-1)
-        flat = e_seq.reshape(-1, D).float()
-        w = self.wte.weight[:self.config.vocab_size].detach().float()  # (V, D)
-
-        if use_metric == "cosine":
-            w_norm = F.normalize(w, dim=-1, eps=1e-8)
-            out_ids = []
-            for start in range(0, flat.size(0), chunk_size):
-                q = F.normalize(flat[start:start + chunk_size], dim=-1, eps=1e-8)
-                scores = q @ w_norm.t()
-                out_ids.append(scores.argmax(dim=-1))
-            return torch.cat(out_ids, dim=0).reshape(orig_shape)
-        elif use_metric == "l2":
-            # argmin_v ||q - w_v||^2  ==  argmax_v (2 q . w_v - ||w_v||^2)
-            w_sq = w.square().sum(dim=-1)  # (V,)
-            out_ids = []
-            for start in range(0, flat.size(0), chunk_size):
-                q = flat[start:start + chunk_size]
-                scores = 2.0 * (q @ w.t()) - w_sq.unsqueeze(0)
-                out_ids.append(scores.argmax(dim=-1))
-            return torch.cat(out_ids, dim=0).reshape(orig_shape)
-        else:
-            raise ValueError(f"Unknown readout metric: {use_metric!r}")
+    def decode_ids(self, z_seq: torch.Tensor) -> torch.Tensor:
+        """Greedy-decode continuous latents (B, T, latent_dim) -> token IDs (B, T)."""
+        return self.decoder(z_seq).argmax(dim=-1)
 
     def forward(
         self,
@@ -788,11 +1037,16 @@ class EmbeddingWorldModel(nn.Module):
         targets: Optional[torch.Tensor] = None,
         kl_weight: Optional[float] = None,
         sample_action: bool = True,
-        compute_readout_metrics: bool = False,
+        compute_decode_metrics: bool = False,
         return_outputs: bool = False,
     ):
         """
-        Full training/evaluation forward pass with ONLY 3 losses: MSE + SIGReg + KL.
+        Full end-to-end training/evaluation forward pass:
+          1. Encode full token sequence with CausalTextEncoder -> continuous latents z
+          2. Apply LeJEPA SIGReg directly to encoder representations z
+          3. Infer latent actions a_t from consecutive detached latents (sg(z_t), sg(z_{t+1}))
+          4. Predict next continuous latent z_hat_{t+1} = CausalLatentTransformer(z_t, a_t) via MSE
+          5. Decode predicted latents back into token logits with CausalTextDecoder via CE (end-to-end)
 
         Supports either:
           - Nanochat dataloader convention: `model(x, y)` where x=(B, T), y=(B, T) shifted by +1.
@@ -804,63 +1058,74 @@ class EmbeddingWorldModel(nn.Module):
         eff_kl_weight = cfg.kl_weight if kl_weight is None else float(kl_weight)
 
         if targets is not None:
-            # Reconstruct contiguous (B, T+1) sequence when targets is x shifted by +1
-            # (or embed x and targets directly if arbitrary target alignment)
             full_ids = torch.cat([token_ids, targets[:, -1:]], dim=1)
-            e = self.encode(full_ids)  # (B, T+1, D)
-            e_curr = e[:, :-1]         # (B, T, D)
-            e_next = e[:, 1:]          # (B, T, D)
             target_ids = targets
         else:
             assert token_ids.size(1) >= 2, f"Need at least 2 tokens (got {token_ids.size(1)})"
-            e = self.encode(token_ids)  # (B, T_full, D)
-            e_curr = e[:, :-1]          # (B, T_full-1, D)
-            e_next = e[:, 1:]           # (B, T_full-1, D)
+            full_ids = token_ids
             target_ids = token_ids[:, 1:]
 
-        # 1. SIGReg on token embeddings (LeJEPA isotropic Gaussian regularizer, no stop-grad)
-        if cfg.sigreg_weight > 0.0:
-            sigreg_loss = self.sigreg(e)
-        else:
-            sigreg_loss = torch.zeros((), device=e.device, dtype=torch.float32)
+        # 1. Causal Transformer Encoder: text tokens -> continuous contextual latents z (B, T+1, D_z)
+        z = self.encoder(full_ids)
+        z_curr = z[:, :-1]  # (B, T, D_z)
+        z_next = z[:, 1:]   # (B, T, D_z)
 
-        # 2. Action Encoder on consecutive embeddings (e_t, e_{t+1})
+        # 2. SIGReg on encoder representations z (LeJEPA isotropic Gaussian regularizer)
+        if cfg.sigreg_weight > 0.0:
+            sigreg_loss = self.sigreg(z)
+        else:
+            sigreg_loss = torch.zeros((), device=z.device, dtype=torch.float32)
+
+        # 3. Action Encoder on consecutive detached latents (sg(z_t), sg(z_{t+1}))
         action, kl_loss, kl_raw, action_mu, action_std = self.action_encoder(
-            e_curr, e_next, sample=sample_action
+            z_curr, z_next, sample=sample_action
         )
 
-        # 3. Main Transformer predicts next embedding e_hat_{t+1} from (e_t, a_t) via AdaLN
-        e_pred = self.predictor(e_curr, action)  # (B, T, D)
+        # 4. Main Transformer predicts next latent z_hat_{t+1} from (z_t, a_t) via AdaLN
+        z_pred = self.predictor(z_curr, action)  # (B, T, D_z)
 
-        # 4. MSE next-embedding prediction loss in fp32 (NO stop-gradient on e_next)
-        pred_loss = F.mse_loss(e_pred.float(), e_next.float())
+        # 5. MSE next-latent prediction loss in fp32 (NO stop-gradient on z_next)
+        pred_loss = F.mse_loss(z_pred.float(), z_next.float())
 
-        # ONLY 3 losses: LeJEPA (1 - lambda)*MSE + lambda*SIGReg + kl_weight*KL
+        # 6. Causal Text Decoder sits on top of the main Transformer (end-to-end CE on z_pred)
+        logits = self.decoder(z_pred)  # (B, T, vocab_size) fp32
+        ce_loss = F.cross_entropy(
+            logits.reshape(-1, cfg.vocab_size),
+            target_ids.reshape(-1),
+        )
+
         total_loss = (
             (1.0 - cfg.sigreg_weight) * pred_loss
             + cfg.sigreg_weight * sigreg_loss
             + eff_kl_weight * kl_loss
+            + cfg.ce_weight * ce_loss
         )
 
         with torch.no_grad():
-            pred_cos = F.cosine_similarity(e_pred.detach().float(), e_next.detach().float(), dim=-1).mean()
+            pred_cos = F.cosine_similarity(z_pred.detach().float(), z_next.detach().float(), dim=-1).mean()
             metrics = {
                 "total_loss": total_loss.detach(),
                 "pred_mse": pred_loss.detach(),
                 "sigreg": sigreg_loss.detach(),
                 "kl_loss": kl_loss.detach(),
                 "kl_raw": kl_raw.detach(),
+                "ce_loss": ce_loss.detach(),
                 "pred_cos": pred_cos,
-                "z_std": e.detach().float().std(),
-                "z_bt_std": e.detach().float().std(dim=(0, 1)).mean(),
+                "z_std": z.detach().float().std(),
+                "z_bt_std": z.detach().float().std(dim=(0, 1)).mean(),
                 "action_std": action_std.detach().mean(),
                 "action_norm": action_mu.detach().norm(dim=-1).mean(),
             }
-            if compute_readout_metrics:
-                pred_ids = self.readout(e_pred.detach())
-                metrics["readout_acc"] = (pred_ids == target_ids).float().mean()
+            if compute_decode_metrics:
+                pred_ids = logits.detach().argmax(dim=-1)
+                metrics["decode_acc"] = (pred_ids == target_ids).float().mean()
             if return_outputs:
-                metrics["e"] = e.detach()
-                metrics["e_pred"] = e_pred.detach()
+                metrics["z"] = z.detach()
+                metrics["z_pred"] = z_pred.detach()
+                metrics["logits"] = logits.detach()
 
         return total_loss, metrics
+
+
+# Backwards-compatible alias
+EmbeddingWorldModel = LatentWorldModel

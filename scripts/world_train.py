@@ -1,30 +1,35 @@
 """
-Train the Large Embedding World Model (LLWM) combining Nanochat GPT with
-Large Embedding Transformers (LeT), LeJEPA SIGReg, and AdaLN latent actions.
+Train the Continuous Latent-Space Language World Model (LLWM) combining:
+  - CausalTextEncoder (~1/8 main Transformer size: half width & half depth)
+  - LeJEPA SIGReg directly on encoder latent representations z
+  - ActionEncoder (Inverse Dynamics Model) on consecutive detached latents
+  - CausalLatentTransformer (Main Body, AdaLN action conditioning) predicting next latent via MSE
+  - CausalTextDecoder (same size as encoder, on top of predictor) decoding latents back to tokens
 
 Configured to match Nanochat's standard model size, batch size, and muP/Power-Lines
 scaling laws (`scripts/base_train.py`):
-  - Default `--depth=20` (model_dim=1280, n_head=10, max_seq_len=2048, window_pattern='SSSL')
-  - Default `--device-batch-size=32`, `--total-batch-size=-1` (auto Power-Lines optimal:
-    524,288 tokens at d12, 1,048,576 tokens at d20)
+  - Default `--depth=20` (main model_dim=1280, n_head=10; encoder/decoder depth=10, dim=640)
+  - At `--depth=26` (~864M main Transformer), encoder & decoder are ~100M each (~1:8 ratio)
+  - Default `--device-batch-size=32`, `--total-batch-size=-1` (auto Power-Lines optimal)
   - Default `--target-param-data-ratio=12` (auto computes optimal `num_iterations`)
-  - Supports H100 `--fp8` training (with BF16 evaluation/planning via `disable_fp8`)
+  - Supports H100/H200 `--fp8` training (with BF16 evaluation/planning via `disable_fp8`)
 
-Only 3 losses are used (NO cross-entropy / lm_head loss, NO stop-grad on MSE):
-  L = (1 - sigreg_weight) * MSE(e_hat_{t+1}, e_{t+1})
-      + sigreg_weight * SIGReg(e)          [default 0.05]
-      + kl_weight * KL(q(a_t|e_t,e_{t+1})) [default 5e-3]
+End-to-end training objective (NO stop-grad on MSE targets):
+  L = (1 - sigreg_weight) * MSE(z_hat_{t+1}, z_{t+1})
+      + sigreg_weight * SIGReg(z)            [default 0.05]
+      + kl_weight * KL(q(a_t|z_t,z_{t+1}))   [default 5e-3]
+      + ce_weight * CE(Decoder(z_hat), y)    [default 1.0]
 
 Run from the repo root directory:
   # 1) Prepare ClimbMix shards & Nanochat BPE tokenizer (if not already done):
   python -m nanochat.dataset -n 170
   python -m scripts.tok_train
 
-  # 2) Train standard Nanochat d20 on 1x H200/H100 (H200 141GB+ fits --device-batch-size=64 or 128):
+  # 2) Train standard Nanochat d20 on 1x H200/H100 (H200 141GB+ fits --device-batch-size=64):
   python -m scripts.world_train --fp8 --device-batch-size=64
 
-  # 3) Train distributed on 8 GPUs:
-  torchrun --standalone --nproc_per_node=8 -m scripts.world_train --depth=20 --fp8
+  # 3) Train ~800M main + ~100M encoder/decoder distributed on 8 GPUs:
+  torchrun --standalone --nproc_per_node=8 -m scripts.world_train --depth=26 --fp8
 
   # 4) Quick CPU smoke test (offline synthetic corpus):
   python -m scripts.world_train --depth=4 --max-seq-len=32 --window-pattern=L \
@@ -66,7 +71,7 @@ from nanochat.common import (
 )
 from nanochat.flash_attention import HAS_FA3, USE_FA3
 from nanochat.gpt import Linear
-from nanochat.world_model import EmbeddingWorldModel, WorldModelConfig
+from nanochat.world_model import LatentWorldModel, WorldModelConfig
 from nanochat.planning import DEFAULT_PLAN_PROMPTS, evaluate_planning
 
 
@@ -227,7 +232,7 @@ def main():
     print_banner()
 
     parser = argparse.ArgumentParser(
-        description="Train Nanochat + Large Embedding Transformer World Model (MSE + LeJEPA SIGReg + KL)"
+        description="Train Continuous Latent-Space World Model (Causal Encoder + AdaLN Predictor + Causal Decoder + SIGReg)"
     )
     # Logging & runtime
     parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb)")
@@ -239,17 +244,23 @@ def main():
     parser.add_argument("--synthetic-data", action="store_true", help="use built-in synthetic token corpus for offline smoke tests")
 
     # Main Nanochat standard Transformer body (matching scripts/base_train.py)
-    parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model (Nanochat standard: 20)")
+    parser.add_argument("--depth", type=int, default=20, help="depth of the main Transformer model (Nanochat standard: 20; 26 ≈ 800M)")
     parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
     parser.add_argument("--head-dim", type=int, default=128, help="target attention head dimension")
-    parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length (Nanochat standard: 2048)")
+    parser.add_argument("--max-seq-len", type=int, default=1024, help="max context length (default: 1024)")
     parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding window pattern tiled across layers (Nanochat standard: 'SSSL'; use 'L' without FA3)")
+
+    # Causal Encoder & Decoder geometry (same size; defaults to ~1:8 of main Transformer via half depth & half width)
+    parser.add_argument("--enc-depth", type=int, default=-1, help="encoder/decoder depth (-1 = auto depth // 2)")
+    parser.add_argument("--enc-dim", type=int, default=-1, help="encoder/decoder width (-1 = auto ~model_dim // 2)")
+    parser.add_argument("--enc-heads", type=int, default=-1, help="encoder/decoder attention heads (-1 = auto)")
+    parser.add_argument("--latent-dim", type=int, default=-1, help="continuous latent dimension (-1 = auto enc_dim)")
 
     # Latent action encoder geometry
     parser.add_argument("--action-dim", type=int, default=32, help="latent action dim (multiple of 32 for multi-GPU ZeRO-2)")
     parser.add_argument("--idm-hidden", type=int, default=-1, help="action encoder MLP hidden dim (-1 = auto)")
 
-    # ONLY 3 losses: MSE (no stop-grad) + LeJEPA SIGReg + KL divergence
+    # Losses: MSE (no stop-grad) + LeJEPA SIGReg + KL + end-to-end Decoder CE
     parser.add_argument("--sigreg-weight", type=float, default=0.05, help="LeJEPA SIGReg weight lambda (default: 0.05)")
     parser.add_argument("--sigreg-slices", type=int, default=1024, help="SIGReg random projection slices (LeJEPA default: 1024)")
     parser.add_argument("--sigreg-knots", type=int, default=17, help="SIGReg Epps-Pulley quadrature knots (LeJEPA default: 17)")
@@ -259,7 +270,8 @@ def main():
     parser.add_argument("--kl-weight", type=float, default=5e-3, help="KL divergence weight on action posterior (default: 5e-3)")
     parser.add_argument("--kl-free-bits", type=float, default=0.1, help="KL free bits per action dimension in nats (default: 0.1)")
     parser.add_argument("--kl-warmup-steps", type=int, default=0, help="linear KL warmup steps (0 = full kl-weight from step 0)")
-    parser.add_argument("--readout-metric", type=str, default="l2", choices=["l2", "cosine"], help="LeT embedding readout metric")
+    parser.add_argument("--ce-weight", type=float, default=1.0, help="end-to-end Decoder cross-entropy loss weight (default: 1.0)")
+    parser.add_argument("--logit-softcap", type=float, default=15.0, help="Decoder logit softcap value (<= 0 disables)")
 
     # Training horizon (exact Nanochat base_train.py precedence: num_iterations > target_flops > target_param_data_ratio)
     parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = compute from scaling laws)")
@@ -270,9 +282,10 @@ def main():
     parser.add_argument("--device-batch-size", type=int, default=32, help="per-device batch size (Nanochat standard: 32; 234GB GPU can use 64 or 128)")
     parser.add_argument("--total-batch-size", type=int, default=-1, help="total batch size in tokens (-1 = auto Power-Lines optimal: 524,288 at d12, 1,048,576 at d20)")
     parser.add_argument("--matrix-lr", type=float, default=0.02, help="Muon LR for Transformer 2D matrices (Nanochat standard: 0.02)")
-    parser.add_argument("--embedding-lr", type=float, default=0.005, help="AdamW base LR for token embedding table `wte`")
+    parser.add_argument("--embedding-lr", type=float, default=0.2, help="AdamW base LR for encoder token embedding table `wte` (Nanochat standard: 0.2)")
+    parser.add_argument("--unembedding-lr", type=float, default=0.004, help="AdamW base LR for decoder `lm_head` (Nanochat standard: 0.004)")
     parser.add_argument("--action-lr", type=float, default=0.002, help="AdamW base LR for ActionEncoder")
-    parser.add_argument("--head-lr", type=float, default=0.004, help="AdamW base LR for AdaLN projections and pred_head")
+    parser.add_argument("--head-lr", type=float, default=0.004, help="AdamW base LR for AdaLN and latent input/output projections")
     parser.add_argument("--scalar-lr", type=float, default=0.5, help="AdamW LR for residual/x0 scalars (Nanochat standard: 0.5)")
     parser.add_argument("--weight-decay", type=float, default=0.28, help="cautious weight decay for Muon at d12 ref (Nanochat standard: 0.28, auto-scaled by T_epoch)")
     parser.add_argument("--grad-clip", type=float, default=1.0, help="global gradient norm clip (<= 0 disables)")
@@ -350,12 +363,16 @@ def main():
 
     # -------------------------------------------------------------------------
     # Build WorldModelConfig via Nanochat meta-device factory (supports d12 scaling reference)
-    def build_model_meta(depth: int) -> EmbeddingWorldModel:
+    def build_model_meta(depth: int, use_user_enc_overrides: bool = True) -> LatentWorldModel:
         base_dim = depth * args.aspect_ratio
         head_dim = min(args.head_dim, base_dim) if base_dim >= 64 else 64
         model_dim = ((base_dim + head_dim - 1) // head_dim) * head_dim
         num_heads = model_dim // head_dim
-        idm_hidden = None if args.idm_hidden <= 0 else args.idm_hidden
+        enc_depth = (None if args.enc_depth <= 0 else args.enc_depth) if use_user_enc_overrides else None
+        enc_dim = (None if args.enc_dim <= 0 else args.enc_dim) if use_user_enc_overrides else None
+        enc_heads = (None if args.enc_heads <= 0 else args.enc_heads) if use_user_enc_overrides else None
+        latent_dim = (None if args.latent_dim <= 0 else args.latent_dim) if use_user_enc_overrides else None
+        idm_hidden = (None if args.idm_hidden <= 0 else args.idm_hidden) if use_user_enc_overrides else None
         cfg = WorldModelConfig(
             sequence_len=args.max_seq_len,
             vocab_size=vocab_size,
@@ -364,6 +381,11 @@ def main():
             n_kv_head=num_heads,
             n_embd=model_dim,
             window_pattern=args.window_pattern,
+            enc_n_layer=enc_depth,
+            enc_n_embd=enc_dim,
+            enc_n_head=enc_heads,
+            enc_n_kv_head=enc_heads,
+            latent_dim=latent_dim,
             action_dim=args.action_dim,
             idm_hidden=idm_hidden,
             sigreg_weight=args.sigreg_weight,
@@ -374,12 +396,13 @@ def main():
             sigreg_slice_chunk=args.sigreg_slice_chunk,
             kl_weight=args.kl_weight,
             kl_free_bits=args.kl_free_bits,
-            readout_metric=args.readout_metric,
+            ce_weight=args.ce_weight,
+            logit_softcap=args.logit_softcap,
         )
         with torch.device("meta"):
-            return EmbeddingWorldModel(cfg)
+            return LatentWorldModel(cfg)
 
-    model = build_model_meta(args.depth)
+    model = build_model_meta(args.depth, use_user_enc_overrides=True)
     config = model.config
     config_dict = asdict(config)
     print0(f"WorldModelConfig:\n{json.dumps(config_dict, indent=2)}")
@@ -388,12 +411,17 @@ def main():
 
     # Parameter breakdown
     pcounts = model.num_scaling_params()
-    tf_pct = 100.0 * pcounts["transformer_total"] / pcounts["total"]
+    pred_pct = 100.0 * pcounts["predictor_total"] / pcounts["total"]
+    enc_ratio = pcounts["encoder_matrices"] / max(pcounts["predictor_matrices"], 1)
     print0("Parameter counts:")
     for k, v in pcounts.items():
         pct = 100.0 * v / pcounts["total"]
         print0(f"  {k:24s}: {v:12,} ({pct:5.1f}%)")
-    print0(f"Main Transformer carries {tf_pct:.1f}% of all parameters.")
+    print0(
+        f"Main Predictor: {pcounts['predictor_total']:,} ({pred_pct:.1f}%) | "
+        f"Encoder: {pcounts['encoder_total']:,} | Decoder: {pcounts['decoder_total']:,} | "
+        f"Enc/Pred matrix ratio: {enc_ratio:.3f} (target 1/8 = 0.125)"
+    )
 
     # Checkpointing setup
     base_dir = get_base_dir()
@@ -420,6 +448,8 @@ def main():
             def fp8_module_filter(mod: nn.Module, fqn: str) -> bool:
                 if not isinstance(mod, nn.Linear):
                     return False
+                if fqn.endswith("lm_head"):
+                    return False
                 if mod.in_features % 16 != 0 or mod.out_features % 16 != 0:
                     return False
                 if min(mod.in_features, mod.out_features) < 128:
@@ -440,9 +470,13 @@ def main():
 
     # -------------------------------------------------------------------------
     # Nanochat scaling laws (exact base_train.py formulas for batch size, LR, WD, horizon)
-    def get_scaling_params(m: EmbeddingWorldModel) -> int:
+    def get_scaling_params(m: LatentWorldModel) -> int:
         pc = m.num_scaling_params()
-        return pc["transformer_matrices"] + pc["transformer_ada"] + pc["pred_head"]
+        return (
+            pc["encoder_matrices"] + pc["encoder_proj"]
+            + pc["predictor_matrices"] + pc["predictor_ada"] + pc["predictor_proj"]
+            + pc["decoder_matrices"] + pc["decoder_proj"]
+        )
 
     num_scaling_params = get_scaling_params(orig_model)
     flops_per_token = orig_model.estimate_flops()
@@ -451,7 +485,7 @@ def main():
     ratio_for_scaling = args.target_param_data_ratio if args.target_param_data_ratio > 0 else 12.0
     target_tokens = int(ratio_for_scaling * num_scaling_params)
 
-    d12_ref = build_model_meta(12)
+    d12_ref = build_model_meta(12, use_user_enc_overrides=False)
     D_REF = ratio_for_scaling * get_scaling_params(d12_ref)
     B_REF = 2 ** 19  # 524,288 tokens (Nanochat d12 reference batch size)
 
@@ -511,6 +545,7 @@ def main():
     optimizer = orig_model.setup_optimizer(
         matrix_lr=args.matrix_lr * batch_lr_scale,
         embedding_lr=args.embedding_lr * batch_lr_scale,
+        unembedding_lr=args.unembedding_lr * batch_lr_scale,
         action_lr=args.action_lr * batch_lr_scale,
         head_lr=args.head_lr * batch_lr_scale,
         scalar_lr=args.scalar_lr * batch_lr_scale,
@@ -709,6 +744,7 @@ def main():
                 f"step {step:05d}/{num_iterations:05d} | "
                 f"tot={accum_metrics['total_loss']:.4f} | "
                 f"mse={accum_metrics['pred_mse']:.4f} | "
+                f"ce={accum_metrics['ce_loss']:.4f} | "
                 f"sigreg={accum_metrics['sigreg']:.4f} | "
                 f"kl={accum_metrics['kl_raw']:.3f} | "
                 f"cos={accum_metrics['pred_cos']:.3f} | "
