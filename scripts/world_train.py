@@ -650,7 +650,7 @@ def main():
                         verbose=True,
                     )
                 em = eval_out["metrics"]
-                last_plan_mse = em.get("plan/prompt_final_goal_mse", em.get("val/plan_final_goal_mse"))
+                last_plan_mse = em.get("val/plan_final_goal_mse", em.get("plan/prompt_final_goal_ce"))
                 summary = " | ".join(f"{k}={v:.4f}" for k, v in em.items())
                 print0(f"Step {step:05d} Eval Summary | {summary}\n")
                 wandb_run.log({"step": step, "total_training_flops": flops_so_far, **em})

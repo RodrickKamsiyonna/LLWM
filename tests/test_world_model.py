@@ -297,11 +297,22 @@ def test_differentiable_cache_rollout_parity(window_pattern):
     assert max_diff < 1e-4, f"RolloutCache diverged from full causal forward: max_diff={max_diff}"
 
 
-def test_planning_reduces_goal_mse_and_decodes():
+def test_planning_reduces_goal_loss_and_decodes():
     torch.manual_seed(6)
     tokenizer = _SyntheticTokenizer()
     cfg = _tiny_config(vocab_size=tokenizer.get_vocab_size())
     model = _build_model(cfg)
+
+    # Warm up a few steps so lm_head / AdaLN move off their 1e-3 near-zero init
+    opt = model.setup_optimizer()
+    train_loader = synthetic_token_data_loader(tokenizer, B=2, T=32, device="cpu")
+    for _ in range(3):
+        tx, ty, _ = next(train_loader)
+        opt.zero_grad(set_to_none=True)
+        loss, _ = model(tx, ty)
+        loss.backward()
+        opt.step()
+
     before_weights = [p.detach().clone() for p in model.parameters()]
 
     for goal in [".", " Paris"]:
@@ -316,11 +327,13 @@ def test_planning_reduces_goal_mse_and_decodes():
             plan_lr=0.1,
             prior_weight=5e-3,
         )
-        assert res.final_goal_mse < res.init_goal_mse, (
-            f"Planning failed to reduce goal MSE for goal={goal!r}: "
-            f"{res.init_goal_mse:.4f} -> {res.final_goal_mse:.4f}"
+        assert res.final_goal_ce < res.init_goal_ce, (
+            f"Planning failed to reduce goal CE for goal={goal!r}: "
+            f"{res.init_goal_ce:.4f} -> {res.final_goal_ce:.4f}"
         )
+        assert isinstance(res.goal_hit, bool)
         assert isinstance(res.decoded_full, str)
+        assert isinstance(res.decoded_prompt, str)
         assert isinstance(res.decoded_plan, str)
 
     val_loader = ((vx, vy) for vx, vy, _ in synthetic_token_data_loader(tokenizer, B=2, T=32, device="cpu"))
@@ -342,7 +355,9 @@ def test_planning_reduces_goal_mse_and_decodes():
     assert "val/kl_raw" in eval_out["metrics"]
     assert "val/ce_loss" in eval_out["metrics"]
     assert "val/decode_acc" in eval_out["metrics"]
-    assert "plan/prompt_final_goal_mse" in eval_out["metrics"]
+    assert "val/plan_final_goal_mse" in eval_out["metrics"]
+    assert "plan/prompt_final_goal_ce" in eval_out["metrics"]
+    assert "plan/prompt_goal_hit_rate" in eval_out["metrics"]
 
     # Ensure model weights & requires_grad flags were not modified by planning
     for p, p0 in zip(model.parameters(), before_weights):

@@ -9,7 +9,8 @@ Every `--eval-every` steps (default 500):
    a sequence of latent actions via MSE to reach the goal latent(s), and decodes
    the planned latents back into BPE tokens via CausalTextDecoder.
 3. Runs text prompt -> goal token planning (e.g., "." or " Paris") end-to-end
-   using Nanochat's BPE tokenizer, CausalTextEncoder, and CausalTextDecoder.
+   using Nanochat's BPE tokenizer, CausalTextEncoder, and differentiable
+   CausalTextDecoder cross-entropy against the target goal token(s).
 """
 
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from typing import Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from nanochat.common import COMPUTE_DTYPE, print0
 from nanochat.world_model import RolloutCache
@@ -36,9 +38,10 @@ class PlanResult:
     prompt: str
     goal: str
     horizon: int
-    init_goal_mse: float
-    final_goal_mse: float
-    mse_reduction_pct: float
+    init_goal_ce: float
+    final_goal_ce: float
+    ce_reduction_pct: float
+    goal_hit: bool
     action_norm: float
     decoded_full: str
     decoded_prompt: str
@@ -239,6 +242,142 @@ def plan_latent_actions(
     }
 
 
+def plan_token_goal_actions(
+    model,
+    z_ctx: torch.Tensor,
+    goal_ids: torch.Tensor,
+    horizon: int = 4,
+    num_restarts: int = 4,
+    plan_steps: int = 80,
+    plan_lr: float = 0.05,
+    prior_weight: float = 5e-3,
+    seed: int = 42,
+) -> dict:
+    """
+    Gradient-based latent action planning toward discrete goal token(s) via
+    differentiable CausalTextDecoder cross-entropy.
+
+    Unlike encoding `goal_ids` in isolation (which is out-of-distribution for a
+    causal RoPE encoder), this rolls out the world model from the prefilled
+    context cache, concatenates the detached context predictor latents
+    `z_pred_ctx` with the differentiable future trajectory `z_traj`, and
+    minimizes cross-entropy on the final G decoded token positions (+ N(0, I)
+    action prior). Only the H future actions are optimized; prompt actions are
+    fixed to the deterministic ActionEncoder mean.
+
+    Args:
+        model: LatentWorldModel (uncompiled).
+        z_ctx: Context latents from CausalTextEncoder (1, T_ctx, D_z).
+        goal_ids: Target goal token IDs (1, G) of dtype torch.long.
+        horizon: Number of future latent steps H to plan (clamped to >= G).
+        num_restarts: Number of parallel candidate plans K optimized jointly.
+        plan_steps: Number of Adam optimization steps on planned actions.
+        plan_lr: Initial Adam learning rate for action optimization.
+        prior_weight: L2 Gaussian prior weight 0.5 * ||a||^2 matching N(0, I) KL prior.
+
+    Returns:
+        dict with best_z_traj (1, H, D_z), z_pred_ctx (1, T_ctx-1, D_z) or None,
+        best_actions (1, H, D_a), best_pred_ids (T_dec,), and CE diagnostics.
+    """
+    device = z_ctx.device
+    G = goal_ids.size(1)
+    H = max(int(horizon), G)
+    K = max(1, int(num_restarts))
+    action_dim = model.config.action_dim
+
+    was_training = model.training
+    model.eval()
+    prev_req = _freeze_model_params(model)
+
+    try:
+        with torch.no_grad():
+            z_ctx_det = z_ctx.detach()
+            goal_ids_det = goal_ids.detach().to(device=device, dtype=torch.long)  # (1, G)
+            z_pred_ctx, base_cache_raw = prefill_context_cache(model, z_ctx_det, return_pred=True)
+            z_pred_ctx_det = None if z_pred_ctx is None else z_pred_ctx.detach()
+            z_pred_ctx_expanded = None if z_pred_ctx_det is None else z_pred_ctx_det.expand(K, -1, -1)
+            base_cache = detach_cache(base_cache_raw)
+            cache_expanded = expand_cache(base_cache, K)
+            z_last_expanded = z_ctx_det[:, -1:, :].expand(K, -1, -1).contiguous()
+            goal_targets = goal_ids_det.expand(K, -1).reshape(K * G)
+
+        # Initialize candidate actions: restart 0 starts at prior mean 0, rest small Gaussian noise
+        gen = torch.Generator(device=device)
+        gen.manual_seed(seed)
+        init_a = torch.randn((K, H, action_dim), generator=gen, device=device, dtype=torch.float32) * 0.25
+        init_a[0].zero_()
+        actions = nn.Parameter(init_a)
+
+        opt = torch.optim.Adam([actions], lr=plan_lr)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(plan_steps, 1), eta_min=plan_lr * 0.1)
+
+        init_goal_ce = None
+        for step_idx in range(plan_steps):
+            opt.zero_grad(set_to_none=True)
+            z_traj = rollout_world_model(model, z_last_expanded, actions, cache=cache_expanded)
+            z_for_dec = (
+                torch.cat([z_pred_ctx_expanded, z_traj], dim=1)
+                if z_pred_ctx_expanded is not None
+                else z_traj
+            )
+            logits = model.decode(z_for_dec)  # (K, T_dec, V) fp32
+            goal_logits = logits[:, -G:, :]  # (K, G, V)
+            goal_ce = F.cross_entropy(
+                goal_logits.reshape(K * G, -1),
+                goal_targets,
+                reduction="none",
+            ).view(K, G).mean(dim=1)  # (K,)
+            if step_idx == 0:
+                init_goal_ce = float(goal_ce.min().item())
+            prior_pen = 0.5 * actions.square().mean(dim=(1, 2))  # (K,)
+            loss = (goal_ce + prior_weight * prior_pen).sum()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_([actions], max_norm=5.0)
+            opt.step()
+            scheduler.step()
+
+        with torch.no_grad():
+            z_traj_final = rollout_world_model(model, z_last_expanded, actions, cache=cache_expanded)
+            z_for_dec_final = (
+                torch.cat([z_pred_ctx_expanded, z_traj_final], dim=1)
+                if z_pred_ctx_expanded is not None
+                else z_traj_final
+            )
+            logits_final = model.decode(z_for_dec_final)  # (K, T_dec, V)
+            goal_logits_final = logits_final[:, -G:, :]
+            final_ces = F.cross_entropy(
+                goal_logits_final.reshape(K * G, -1),
+                goal_targets,
+                reduction="none",
+            ).view(K, G).mean(dim=1)  # (K,)
+            best_idx = int(final_ces.argmin().item())
+            final_goal_ce = float(final_ces[best_idx].item())
+            if init_goal_ce is None:
+                init_goal_ce = final_goal_ce
+            best_z_traj = z_traj_final[best_idx:best_idx + 1].detach()
+            best_actions = actions.detach()[best_idx:best_idx + 1]
+            best_pred_ids = logits_final[best_idx].argmax(dim=-1).detach()
+            goal_hit = bool(torch.equal(best_pred_ids[-G:], goal_ids_det[0]))
+            action_norm = float(best_actions.norm(dim=-1).mean().item())
+    finally:
+        _restore_model_params(model, prev_req)
+        if was_training:
+            model.train()
+
+    reduction = 100.0 * (init_goal_ce - final_goal_ce) / max(init_goal_ce, 1e-8)
+    return {
+        "best_z_traj": best_z_traj,
+        "z_pred_ctx": z_pred_ctx_det,
+        "best_actions": best_actions,
+        "best_pred_ids": best_pred_ids,
+        "init_goal_ce": init_goal_ce,
+        "final_goal_ce": final_goal_ce,
+        "ce_reduction_pct": reduction,
+        "goal_hit": goal_hit,
+        "action_norm": action_norm,
+    }
+
+
 def plan_text_prompt_to_goal(
     model,
     tokenizer,
@@ -254,9 +393,9 @@ def plan_text_prompt_to_goal(
     """
     End-to-end text goal planning:
       tokenize(prompt) -> CausalTextEncoder -> z_ctx
-      tokenize(goal)   -> CausalTextEncoder -> z_goal
-      optimize latent actions via MSE rollout -> best_z_traj
-      CausalTextDecoder([z_pred_ctx, best_z_traj]) -> token IDs -> text.
+      prefill prompt via ActionEncoder (fixed)
+      optimize future latent actions via CausalTextDecoder CE on goal token(s)
+      decode [z_pred_ctx, best_z_traj] -> token IDs -> text.
     """
     device = model.get_device()
     bos_id = tokenizer.get_bos_token_id()
@@ -270,12 +409,11 @@ def plan_text_prompt_to_goal(
 
     with torch.no_grad():
         z_ctx = model.encode(prompt_t)   # (1, T_ctx, D_z)
-        z_goal = model.encode(goal_t)    # (1, G, D_z)
 
-    plan = plan_latent_actions(
+    plan = plan_token_goal_actions(
         model=model,
         z_ctx=z_ctx,
-        z_goal=z_goal,
+        goal_ids=goal_t,
         horizon=horizon,
         num_restarts=num_restarts,
         plan_steps=plan_steps,
@@ -284,29 +422,23 @@ def plan_text_prompt_to_goal(
         seed=seed,
     )
 
-    with torch.no_grad():
-        z_pred_ctx = plan["z_pred_ctx"]
-        best_z_traj = plan["best_z_traj"]
-        if z_pred_ctx is not None:
-            z_for_dec = torch.cat([z_pred_ctx, best_z_traj], dim=1)  # (1, T_ctx - 1 + H, D_z)
-            n_ctx_dec = z_pred_ctx.size(1)
-        else:
-            z_for_dec = best_z_traj
-            n_ctx_dec = 0
-
-        pred_ids = model.decode_ids(z_for_dec)[0].tolist()
-        strip_bos = lambda toks: [t for t in toks if t != bos_id]
-        decoded_full = tokenizer.decode(strip_bos(pred_ids))
-        decoded_prompt = tokenizer.decode(strip_bos(pred_ids[:n_ctx_dec]))
-        decoded_plan = tokenizer.decode(strip_bos(pred_ids[n_ctx_dec:]))
+    z_pred_ctx = plan["z_pred_ctx"]
+    best_z_traj = plan["best_z_traj"]
+    n_ctx_dec = z_pred_ctx.size(1) if z_pred_ctx is not None else 0
+    pred_ids = plan["best_pred_ids"].tolist()
+    strip_bos = lambda toks: [t for t in toks if t != bos_id]
+    decoded_full = tokenizer.decode(strip_bos(pred_ids))
+    decoded_prompt = tokenizer.decode(strip_bos(pred_ids[:n_ctx_dec]))
+    decoded_plan = tokenizer.decode(strip_bos(pred_ids[n_ctx_dec:]))
 
     return PlanResult(
         prompt=prompt,
         goal=goal,
         horizon=best_z_traj.size(1),
-        init_goal_mse=plan["init_goal_mse"],
-        final_goal_mse=plan["final_goal_mse"],
-        mse_reduction_pct=plan["mse_reduction_pct"],
+        init_goal_ce=plan["init_goal_ce"],
+        final_goal_ce=plan["final_goal_ce"],
+        ce_reduction_pct=plan["ce_reduction_pct"],
+        goal_hit=plan["goal_hit"],
         action_norm=plan["action_norm"],
         decoded_full=decoded_full,
         decoded_prompt=decoded_prompt,
@@ -434,11 +566,11 @@ def evaluate_planning(
                     print0(f"    GT  : {gt_txt!r}")
                     print0(f"    PLAN: {plan_txt!r}")
 
-    # 2. Text prompt -> goal token(s) planning
+    # 2. Text prompt -> goal token(s) planning (via differentiable decoder CE)
     prompt_list = DEFAULT_PLAN_PROMPTS if prompts is None else prompts
     prompt_results: list[PlanResult] = []
     if prompt_list:
-        p_init, p_final, p_red = [], [], []
+        p_init, p_final, p_red, p_hits = [], [], [], []
         for idx, (prompt_str, goal_str, h_override) in enumerate(prompt_list):
             h_use = h_override if h_override > 0 else plan_horizon
             res = plan_text_prompt_to_goal(
@@ -454,19 +586,25 @@ def evaluate_planning(
                 seed=42 + idx,
             )
             prompt_results.append(res)
-            p_init.append(res.init_goal_mse)
-            p_final.append(res.final_goal_mse)
-            p_red.append(res.mse_reduction_pct)
+            p_init.append(res.init_goal_ce)
+            p_final.append(res.final_goal_ce)
+            p_red.append(res.ce_reduction_pct)
+            p_hits.append(1.0 if res.goal_hit else 0.0)
             if verbose:
                 print0(
                     f"  [Prompt Plan] prompt={res.prompt!r} -> goal={res.goal!r} (H={res.horizon}) | "
-                    f"mse: {res.init_goal_mse:.4f} -> {res.final_goal_mse:.4f} ({res.mse_reduction_pct:+.1f}%)"
+                    f"ce: {res.init_goal_ce:.4f} -> {res.final_goal_ce:.4f} ({res.ce_reduction_pct:+.1f}%) | "
+                    f"hit={res.goal_hit}"
                 )
-                print0(f"    DECODED FULL: {res.decoded_full!r}  (plan tail: {res.decoded_plan!r})")
+                print0(
+                    f"    PLANNED: {res.prompt + res.decoded_plan!r}  "
+                    f"(plan tail: {res.decoded_plan!r} | ctx recon: {res.decoded_prompt!r})"
+                )
 
-        eval_metrics["plan/prompt_init_goal_mse"] = sum(p_init) / len(p_init)
-        eval_metrics["plan/prompt_final_goal_mse"] = sum(p_final) / len(p_final)
-        eval_metrics["plan/prompt_mse_reduction_pct"] = sum(p_red) / len(p_red)
+        eval_metrics["plan/prompt_init_goal_ce"] = sum(p_init) / len(p_init)
+        eval_metrics["plan/prompt_final_goal_ce"] = sum(p_final) / len(p_final)
+        eval_metrics["plan/prompt_ce_reduction_pct"] = sum(p_red) / len(p_red)
+        eval_metrics["plan/prompt_goal_hit_rate"] = sum(p_hits) / len(p_hits)
 
     if was_training:
         model.train()
