@@ -258,8 +258,9 @@ def plan_token_goal_actions(
     plan_lr: float = 0.05,
     prior_weight: float = 5e-3,
     fluency_weight: float = 0.3,
-    faithfulness_weight: float = 2.0,
-    zero_goal_actions: bool = True,
+    faithfulness_weight: float = 1.0,
+    goal_ce_margin: float = 0.20,
+    zero_goal_actions: bool = False,
     seed: int = 42,
     prompt_ids: Optional[torch.Tensor] = None,
 ) -> dict:
@@ -321,13 +322,18 @@ def plan_token_goal_actions(
 
         def _compute_reg_pen(z_traj_cur: torch.Tensor, logits_cur: torch.Tensor) -> torch.Tensor:
             """
-            Compute weighted fluency + re-encoding faithfulness regularization:
-              - fluency_weight: SIGReg unit-std anchor + re-encoded 1-step a=0 self-prior CE
-              - faithfulness_weight: MSE(z_bridge, sg(Encoder(decode(z_bridge)))) to close
-                the decoder null-space and prevent continuous-latent steganography.
+            Simplified Option-A bridging regularization (zero ad-hoc sub-terms):
+              - fluency_weight * H(p_a, p_0): CFG self-prior cross-entropy against the world
+                model's own re-encoded a=0 LM distribution p_0(. | x_<=h).
+              - faithfulness_weight * MSE(z_bridge, sg(Encoder(decode(z_bridge)))): snaps
+                continuous bridging latents onto Encoder's SIGReg manifold (subsumes std=1
+                and prevents decoder null-space steganography).
             """
             total_reg = torch.zeros((K,), device=device, dtype=torch.float32)
-            need_enc = (H > G) and (prompt_ids_expanded is not None) and (
+            if H <= G:
+                return total_reg
+
+            need_enc = (prompt_ids_expanded is not None) and (
                 fluency_weight > 0.0 or faithfulness_weight > 0.0
             )
             z_prior_in = None
@@ -338,41 +344,30 @@ def plan_token_goal_actions(
                     z_prior_in = model.encode(prior_ids)
 
             if fluency_weight > 0.0:
-                z_for_std = z_traj_cur[:, :H - G] if (zero_goal_actions and H > G) else z_traj_cur
-                f_pen = (z_for_std.float().std(dim=-1) - 1.0).square().mean(dim=1)
-                if H > G:
-                    with torch.no_grad():
-                        z_p = (
-                            z_prior_in
-                            if z_prior_in is not None
-                            else torch.cat([z_ctx_expanded, z_traj_cur[:, :-1].detach()], dim=1)
-                        )
-                        a_zero_all = torch.zeros(
-                            (K, z_p.size(1), action_dim),
-                            device=device,
-                            dtype=z_p.dtype,
-                        )
-                        z_pred_zero = model.predictor(z_p, a_zero_all, cache=None, use_cache=False)
-                        logits_zero = model.decoder(z_pred_zero)  # (K, T_ctx + H - 1, V) fp32
-                        bridge_prior_logits = logits_zero[:, -H:-G, :]  # (K, H-G, V)
-                        bridge_prior_logp = F.log_softmax(bridge_prior_logits, dim=-1)
-                        bridge_prior_p = bridge_prior_logp.exp()
+                with torch.no_grad():
+                    z_p = (
+                        z_prior_in
+                        if z_prior_in is not None
+                        else torch.cat([z_ctx_expanded, z_traj_cur[:, :-1].detach()], dim=1)
+                    )
+                    a_zero_all = torch.zeros(
+                        (K, z_p.size(1), action_dim),
+                        device=device,
+                        dtype=z_p.dtype,
+                    )
+                    z_pred_zero = model.predictor(z_p, a_zero_all, cache=None, use_cache=False)
+                    logits_zero = model.decoder(z_pred_zero)  # (K, T_ctx + H - 1, V) fp32
+                    bridge_prior_logp = F.log_softmax(logits_zero[:, -H:-G, :], dim=-1)  # (K, H-G, V)
 
-                    bridge_logits = logits_cur[:, -H:-G, :]  # (K, H-G, V)
-                    bridge_logp = F.log_softmax(bridge_logits, dim=-1)
-                    bridge_p = bridge_logp.exp()
-                    rev_ce = -(bridge_p * bridge_prior_logp).sum(dim=-1).mean(dim=1)
-                    fwd_ce = -(bridge_prior_p * bridge_logp).sum(dim=-1).mean(dim=1)
-                    f_pen = f_pen + (0.85 * rev_ce + 0.15 * fwd_ce)
-                total_reg = total_reg + fluency_weight * f_pen
+                bridge_p = F.softmax(logits_cur[:, -H:-G, :], dim=-1)  # (K, H-G, V)
+                fluency_ce = -(bridge_p * bridge_prior_logp).sum(dim=-1).mean(dim=1)  # H(p_a, p_0)
+                total_reg = total_reg + fluency_weight * fluency_ce
 
-            if faithfulness_weight > 0.0 and z_prior_in is not None and H > G:
-                # Snap continuous bridging latents onto the exact 640D Encoder latent of their
-                # decoded discrete tokens (eliminates decoder null-space steganography).
+            if faithfulness_weight > 0.0 and z_prior_in is not None:
                 n_bridge = H - G
                 z_enc_bridge = z_prior_in[:, T_ctx:T_ctx + n_bridge].detach().float()
-                faith_pen = (z_traj_cur[:, :n_bridge].float() - z_enc_bridge).square().mean(dim=(1, 2))
-                total_reg = total_reg + faithfulness_weight * faith_pen
+                faith_mse = (z_traj_cur[:, :n_bridge].float() - z_enc_bridge).square().mean(dim=(1, 2))
+                total_reg = total_reg + faithfulness_weight * faith_mse
 
             return total_reg
 
@@ -444,18 +439,23 @@ def plan_token_goal_actions(
             opt.zero_grad(set_to_none=True)
             z_traj, logits = _forward_rollout(actions)  # (K, H, D_z), (K, T_dec, V) fp32
             goal_logits = logits[:, -G:, :]  # (K, G, V)
-            goal_ce = F.cross_entropy(
+            goal_ce_per_tok = F.cross_entropy(
                 goal_logits.reshape(K * G, -1),
                 goal_targets,
                 reduction="none",
-            ).view(K, G).mean(dim=1)  # (K,)
+            ).view(K, G)  # (K, G)
+            goal_ce = goal_ce_per_tok.mean(dim=1)  # (K,)
             if step_idx == 0:
                 init_goal_ce = float(goal_ce.min().item())
+            goal_loss = (
+                F.relu(goal_ce_per_tok - goal_ce_margin).mean(dim=1)
+                if goal_ce_margin > 0.0
+                else goal_ce
+            )
             # Sum over action_dim so prior_weight matches training N(0, I) KL scale
             prior_pen = 0.5 * actions.square().sum(dim=-1).mean(dim=1)  # (K,)
-            # Optional bridging fluency & re-encoding faithfulness regularization
             reg_pen = _compute_reg_pen(z_traj, logits) if (fluency_weight > 0.0 or faithfulness_weight > 0.0) else torch.zeros_like(goal_ce)
-            loss = (goal_ce + prior_weight * prior_pen + reg_pen).sum()
+            loss = (goal_loss + prior_weight * prior_pen + reg_pen).sum()
             loss.backward()
             torch.nn.utils.clip_grad_norm_([actions], max_norm=5.0)
             opt.step()
@@ -464,18 +464,24 @@ def plan_token_goal_actions(
         with torch.no_grad():
             z_traj_final, logits_final = _forward_rollout(actions)
             goal_logits_final = logits_final[:, -G:, :]
-            final_ces = F.cross_entropy(
+            final_ces_per_tok = F.cross_entropy(
                 goal_logits_final.reshape(K * G, -1),
                 goal_targets,
                 reduction="none",
-            ).view(K, G).mean(dim=1)  # (K,)
+            ).view(K, G)  # (K, G)
+            final_ces = final_ces_per_tok.mean(dim=1)  # (K,)
+            final_goal_loss = (
+                F.relu(final_ces_per_tok - goal_ce_margin).mean(dim=1)
+                if goal_ce_margin > 0.0
+                else final_ces
+            )
             final_prior = 0.5 * actions.square().sum(dim=-1).mean(dim=1)
             final_reg = (
                 _compute_reg_pen(z_traj_final, logits_final)
                 if (fluency_weight > 0.0 or faithfulness_weight > 0.0)
                 else torch.zeros_like(final_ces)
             )
-            final_total = final_ces + prior_weight * final_prior + final_reg
+            final_total = final_goal_loss + prior_weight * final_prior + final_reg
             # Prefer restarts that hit the exact goal with lowest total (goal + prior + fluency) loss
             pred_ids_all = logits_final.argmax(dim=-1)  # (K, T_dec)
             hits = (pred_ids_all[:, -G:] == goal_ids_det).all(dim=1)  # (K,)
@@ -527,8 +533,9 @@ def plan_text_prompt_to_goal(
     plan_lr: float = 0.05,
     prior_weight: float = 5e-3,
     fluency_weight: float = 0.3,
-    faithfulness_weight: float = 2.0,
-    zero_goal_actions: bool = True,
+    faithfulness_weight: float = 1.0,
+    goal_ce_margin: float = 0.20,
+    zero_goal_actions: bool = False,
     seed: int = 42,
 ) -> PlanResult:
     """
@@ -562,6 +569,7 @@ def plan_text_prompt_to_goal(
         prior_weight=prior_weight,
         fluency_weight=fluency_weight,
         faithfulness_weight=faithfulness_weight,
+        goal_ce_margin=goal_ce_margin,
         zero_goal_actions=zero_goal_actions,
         seed=seed,
         prompt_ids=prompt_t,
