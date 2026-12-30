@@ -79,6 +79,19 @@ class WorldModelConfig:
     # Latent action (Inverse Dynamics Model) geometry
     action_dim: int = 32
     idm_hidden: Optional[int] = None
+    # Fixed posterior std > 0 prevents ActionEncoder from smuggling next-token info in variance
+    # (eliminates train/eval sample=True vs sample=False mismatch). Set <= 0 for learned logstd.
+    action_fixed_std: float = 0.15
+    # Sequence-level action dropout (a_t -> 0) during training so Predictor learns a fluent a=0 prior
+    action_dropout: float = 0.25
+
+    # 2-step autoregressive rollout regularization (eliminates multi-step exposure bias / variance collapse)
+    rollout_weight: float = 0.5
+    rollout_batch_frac: float = 0.25
+
+    # Optional ablation flags
+    stop_grad_mse: bool = False
+    no_action: bool = False
 
     # Loss hyperparameters
     # SIGReg (LeJEPA, arXiv:2511.08544): 1024 slices, 17 knots on [0, 3.0], lambda=0.05
@@ -143,6 +156,9 @@ class WorldModelConfig:
             f"sigreg_weight must be in [0, 1) for LeJEPA (1 - lambda)*MSE + lambda*SIGReg (got {self.sigreg_weight})"
         )
         assert self.ce_weight >= 0.0, f"ce_weight must be >= 0 (got {self.ce_weight})"
+        assert 0.0 <= self.action_dropout <= 1.0, f"action_dropout must be in [0, 1] (got {self.action_dropout})"
+        assert self.rollout_weight >= 0.0, f"rollout_weight must be >= 0 (got {self.rollout_weight})"
+        assert 0.0 < self.rollout_batch_frac <= 1.0, f"rollout_batch_frac must be in (0, 1] (got {self.rollout_batch_frac})"
 
 
 @dataclass
@@ -340,19 +356,26 @@ class ActionEncoder(nn.Module):
         self.latent_dim = config.latent_dim
         self.action_dim = config.action_dim
         self.free_bits = config.kl_free_bits
+        self.fixed_std = float(config.action_fixed_std)
         hidden = config.idm_hidden
 
         self.fc1 = Linear(2 * config.latent_dim, hidden, bias=False)
         self.fc2 = Linear(hidden, hidden, bias=False)
         self.mu_head = Linear(hidden, config.action_dim, bias=False)
-        self.logstd_head = Linear(hidden, config.action_dim, bias=False)
+        if self.fixed_std <= 0.0:
+            self.logstd_head = Linear(hidden, config.action_dim, bias=False)
+        else:
+            self.logstd_head = None
 
-    def _encode_params(self, z_curr: torch.Tensor, z_next: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _encode_params(self, z_curr: torch.Tensor, z_next: torch.Tensor) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         pair = torch.cat([z_curr.detach(), z_next.detach()], dim=-1)
         h = F.silu(norm(self.fc1(pair)))
         h = F.silu(norm(self.fc2(h)))
         mu = self.mu_head(h)
-        logstd = self.logstd_head(h).clamp(-6.0, 2.0)
+        if self.logstd_head is not None:
+            logstd = self.logstd_head(h).clamp(-6.0, 2.0)
+        else:
+            logstd = None
         return mu, logstd
 
     def encode_mean(self, z_curr: torch.Tensor, z_next: torch.Tensor) -> torch.Tensor:
@@ -368,16 +391,22 @@ class ActionEncoder(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         mu, logstd = self._encode_params(z_curr, z_next)
         mu32 = mu.float()
-        logstd32 = logstd.float()
-        std32 = torch.exp(logstd32)
+        if logstd is not None:
+            logstd32 = logstd.float()
+            std32 = torch.exp(logstd32)
+            # KL(N(mu, std^2) || N(0, I)) per dimension
+            kl_per_dim = 0.5 * (mu32.square() + std32.square() - 1.0 - 2.0 * logstd32)
+        else:
+            std32 = torch.full_like(mu32, self.fixed_std)
+            # Exact L2 Gaussian KL wrt fixed isotropic smoothing std (prevents variance smuggling)
+            kl_per_dim = 0.5 * mu32.square()
+
         if sample:
             action32 = mu32 + std32 * torch.randn_like(mu32)
         else:
             action32 = mu32
         action = action32.to(mu.dtype)
 
-        # KL(N(mu, std^2) || N(0, I)) per dimension
-        kl_per_dim = 0.5 * (mu32.square() + std32.square() - 1.0 - 2.0 * logstd32)
         if self.free_bits > 0.0:
             kl_loss = kl_per_dim.clamp(min=self.free_bits).sum(dim=-1).mean()
         else:
@@ -819,7 +848,8 @@ class LatentWorldModel(nn.Module):
         nn.init.uniform_(self.action_encoder.fc1.weight, -s_idm, s_idm)
         nn.init.uniform_(self.action_encoder.fc2.weight, -s_idm, s_idm)
         nn.init.normal_(self.action_encoder.mu_head.weight, mean=0.0, std=0.02)
-        nn.init.normal_(self.action_encoder.logstd_head.weight, mean=0.0, std=0.02)
+        if self.action_encoder.logstd_head is not None:
+            nn.init.normal_(self.action_encoder.logstd_head.weight, mean=0.0, std=0.02)
 
         # 3. Main Transformer Predictor Body (Nanochat init + near-zero AdaLN init)
         s_in = (3.0 ** 0.5) * (cfg.latent_dim ** -0.5)
@@ -921,7 +951,8 @@ class LatentWorldModel(nn.Module):
             for window, _ in mod.window_sizes:
                 eff_seq = t if window < 0 else min(window, t)
                 attn_flops += 12 * h * q * eff_seq
-        matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, Linear))
+        # Use nn.Linear so both Linear and Float8Linear are counted accurately for MFU
+        matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
         return float(6 * matmul_params + attn_flops)
 
     def setup_optimizer(
@@ -1081,11 +1112,21 @@ class LatentWorldModel(nn.Module):
             z_curr, z_next, sample=sample_action
         )
 
-        # 4. Main Transformer predicts next latent z_hat_{t+1} from (z_t, a_t) via AdaLN
-        z_pred = self.predictor(z_curr, action)  # (B, T, D_z)
+        # Apply optional no_action ablation or sequence-level action dropout (trains fluent a=0 prior)
+        if cfg.no_action:
+            action_eff = torch.zeros_like(action)
+        elif self.training and cfg.action_dropout > 0.0:
+            keep_mask = (torch.rand((z_curr.size(0), 1, 1), device=z.device) >= cfg.action_dropout).to(action.dtype)
+            action_eff = action * keep_mask
+        else:
+            action_eff = action
 
-        # 5. MSE next-latent prediction loss in fp32 (NO stop-gradient on z_next)
-        pred_loss = F.mse_loss(z_pred.float(), z_next.float())
+        # 4. Main Transformer predicts next latent z_hat_{t+1} from (z_t, a_t) via AdaLN
+        z_pred = self.predictor(z_curr, action_eff)  # (B, T, D_z)
+
+        # 5. MSE next-latent prediction loss in fp32 (live z_next by default; optional stop-grad ablation)
+        z_target = z_next.detach() if cfg.stop_grad_mse else z_next
+        pred_loss = F.mse_loss(z_pred.float(), z_target.float())
 
         # 6. Causal Text Decoder sits on top of the main Transformer (end-to-end CE on z_pred)
         logits = self.decoder(z_pred)  # (B, T, vocab_size) fp32
@@ -1094,11 +1135,28 @@ class LatentWorldModel(nn.Module):
             target_ids.reshape(-1),
         )
 
+        # 7. Optional 2-step autoregressive latent rollout loss on a sub-batch (eliminates exposure bias)
+        # Prepend z_0 (<|bos|>) so sequence length stays exact T (FP8/RoPE/BOS aligned)
+        rollout_mse = torch.zeros((), device=z.device, dtype=torch.float32)
+        rollout_ce = torch.zeros((), device=z.device, dtype=torch.float32)
+        if self.training and cfg.rollout_weight > 0.0 and z_curr.size(1) >= 2:
+            b_roll = max(1, int(round(z_curr.size(0) * cfg.rollout_batch_frac)))
+            z_in_2 = torch.cat([z_curr[:b_roll, :1], z_pred[:b_roll, :-1]], dim=1)
+            z_pred_2 = self.predictor(z_in_2, action_eff[:b_roll])
+            rollout_mse = F.mse_loss(z_pred_2[:, 1:].float(), z_target[:b_roll, 1:].float())
+            if cfg.ce_weight > 0.0:
+                logits_2 = self.decoder(z_pred_2)
+                rollout_ce = F.cross_entropy(
+                    logits_2[:, 1:].reshape(-1, cfg.vocab_size),
+                    target_ids[:b_roll, 1:].reshape(-1),
+                )
+
         total_loss = (
             (1.0 - cfg.sigreg_weight) * pred_loss
             + cfg.sigreg_weight * sigreg_loss
             + eff_kl_weight * kl_loss
             + cfg.ce_weight * ce_loss
+            + cfg.rollout_weight * ((1.0 - cfg.sigreg_weight) * rollout_mse + cfg.ce_weight * rollout_ce)
         )
 
         with torch.no_grad():
@@ -1106,6 +1164,8 @@ class LatentWorldModel(nn.Module):
             metrics = {
                 "total_loss": total_loss.detach(),
                 "pred_mse": pred_loss.detach(),
+                "rollout_mse": rollout_mse.detach(),
+                "rollout_ce": rollout_ce.detach(),
                 "sigreg": sigreg_loss.detach(),
                 "kl_loss": kl_loss.detach(),
                 "kl_raw": kl_raw.detach(),
@@ -1119,6 +1179,14 @@ class LatentWorldModel(nn.Module):
             if compute_decode_metrics:
                 pred_ids = logits.detach().argmax(dim=-1)
                 metrics["decode_acc"] = (pred_ids == target_ids).float().mean()
+                # Also measure zero-action prior CE & accuracy (evaluates fluent a=0 world-model prior)
+                z_pred_zero = self.predictor(z_curr, torch.zeros_like(action))
+                logits_zero = self.decoder(z_pred_zero)
+                metrics["ce_zero"] = F.cross_entropy(
+                    logits_zero.reshape(-1, cfg.vocab_size),
+                    target_ids.reshape(-1),
+                ).detach()
+                metrics["decode_acc_zero"] = (logits_zero.detach().argmax(dim=-1) == target_ids).float().mean()
             if return_outputs:
                 metrics["z"] = z.detach()
                 metrics["z_pred"] = z_pred.detach()

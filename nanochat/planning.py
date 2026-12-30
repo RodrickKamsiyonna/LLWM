@@ -208,7 +208,8 @@ def plan_latent_actions(
             goal_err = (z_traj[:, -G:, :].float() - z_goal_expanded).square().mean(dim=(1, 2))  # (K,)
             if step_idx == 0:
                 init_goal_mse = float(goal_err.min().item())
-            prior_pen = 0.5 * actions.square().mean(dim=(1, 2))  # (K,)
+            # Sum over action_dim so prior_weight matches training N(0, I) KL scale
+            prior_pen = 0.5 * actions.square().sum(dim=-1).mean(dim=1)  # (K,)
             loss = (goal_err + prior_weight * prior_pen).sum()
             loss.backward()
             torch.nn.utils.clip_grad_norm_([actions], max_norm=5.0)
@@ -251,6 +252,7 @@ def plan_token_goal_actions(
     plan_steps: int = 80,
     plan_lr: float = 0.05,
     prior_weight: float = 5e-3,
+    fluency_weight: float = 0.15,
     seed: int = 42,
 ) -> dict:
     """
@@ -329,8 +331,21 @@ def plan_token_goal_actions(
             ).view(K, G).mean(dim=1)  # (K,)
             if step_idx == 0:
                 init_goal_ce = float(goal_ce.min().item())
-            prior_pen = 0.5 * actions.square().mean(dim=(1, 2))  # (K,)
-            loss = (goal_ce + prior_weight * prior_pen).sum()
+            # Sum over action_dim so prior_weight matches training N(0, I) KL scale
+            prior_pen = 0.5 * actions.square().sum(dim=-1).mean(dim=1)  # (K,)
+            # Optional bridging fluency & manifold-norm regularization on intermediate steps
+            fluency_pen = torch.zeros_like(goal_ce)
+            if fluency_weight > 0.0:
+                # Keep rolled-out latents near SIGReg's unit variance (prevents rollout shrinkage)
+                z_std_pen = (z_traj.float().std(dim=-1) - 1.0).square().mean(dim=1)
+                fluency_pen = fluency_pen + z_std_pen
+                if H > G:
+                    # Encourage confident, low-entropy bridging tokens on positions [0 .. H-G-1]
+                    bridge_logits = logits[:, -H:-G, :]  # (K, H-G, V)
+                    bridge_logp = F.log_softmax(bridge_logits, dim=-1)
+                    bridge_ent = -(bridge_logp.exp() * bridge_logp).sum(dim=-1).mean(dim=1)  # (K,)
+                    fluency_pen = fluency_pen + 0.1 * bridge_ent
+            loss = (goal_ce + prior_weight * prior_pen + fluency_weight * fluency_pen).sum()
             loss.backward()
             torch.nn.utils.clip_grad_norm_([actions], max_norm=5.0)
             opt.step()
@@ -388,6 +403,7 @@ def plan_text_prompt_to_goal(
     plan_steps: int = 80,
     plan_lr: float = 0.05,
     prior_weight: float = 5e-3,
+    fluency_weight: float = 0.15,
     seed: int = 42,
 ) -> PlanResult:
     """
@@ -419,6 +435,7 @@ def plan_text_prompt_to_goal(
         plan_steps=plan_steps,
         plan_lr=plan_lr,
         prior_weight=prior_weight,
+        fluency_weight=fluency_weight,
         seed=seed,
     )
 
@@ -481,8 +498,10 @@ def evaluate_planning(
             "sigreg": 0.0,
             "kl_raw": 0.0,
             "ce_loss": 0.0,
+            "ce_zero": 0.0,
             "pred_cos": 0.0,
             "decode_acc": 0.0,
+            "decode_acc_zero": 0.0,
         }
         saved_val_full = None
         with torch.no_grad():

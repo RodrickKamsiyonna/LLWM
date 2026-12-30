@@ -141,11 +141,14 @@ def test_default_hyperparameters_and_end_to_end_losses():
         + cfg.sigreg_weight * metrics["sigreg"]
         + cfg.kl_weight * metrics["kl_loss"]
         + cfg.ce_weight * metrics["ce_loss"]
+        + cfg.rollout_weight * ((1.0 - cfg.sigreg_weight) * metrics["rollout_mse"] + cfg.ce_weight * metrics["rollout_ce"])
     )
     assert torch.allclose(loss.detach(), expected, atol=1e-5), (
-        f"Total loss {loss.item()} != exact 4-loss sum {expected.item()}"
+        f"Total loss {loss.item()} != exact loss sum {expected.item()}"
     )
     assert "decode_acc" in metrics
+    assert "ce_zero" in metrics
+    assert "rollout_mse" in metrics and metrics["rollout_mse"].item() > 0.0
 
     # Verify NO stop-gradient on MSE target: a token appearing ONLY at the final target position
     # must still receive a non-zero gradient in encoder.wte when sigreg_weight=0, kl_weight=0, ce_weight=0.
@@ -236,7 +239,8 @@ def test_action_encoder_detaches_latents_and_kl():
 
     with torch.no_grad():
         model.action_encoder.mu_head.weight.zero_()
-        model.action_encoder.logstd_head.weight.zero_()
+        if model.action_encoder.logstd_head is not None:
+            model.action_encoder.logstd_head.weight.zero_()
         _, kl_loss0, kl_raw0, _, _ = model.action_encoder(z_curr.detach(), z_next.detach(), sample=False)
     assert abs(kl_raw0.item()) < 1e-6
     assert abs(kl_loss0.item() - cfg.action_dim * cfg.kl_free_bits) < 1e-5

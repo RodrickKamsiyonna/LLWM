@@ -259,6 +259,12 @@ def main():
     # Latent action encoder geometry
     parser.add_argument("--action-dim", type=int, default=32, help="latent action dim (multiple of 32 for multi-GPU ZeRO-2)")
     parser.add_argument("--idm-hidden", type=int, default=-1, help="action encoder MLP hidden dim (-1 = auto)")
+    parser.add_argument("--action-fixed-std", type=float, default=0.15, help="fixed Gaussian smoothing std in ActionEncoder (>0 prevents variance smuggling; <=0 uses learned logstd)")
+    parser.add_argument("--action-dropout", type=float, default=0.25, help="sequence-level action dropout (a_t -> 0) during training to learn a fluent a=0 prior")
+    parser.add_argument("--rollout-weight", type=float, default=0.5, help="weight on 2-step autoregressive latent rollout loss (0 disables)")
+    parser.add_argument("--rollout-batch-frac", type=float, default=0.25, help="fraction of micro-batch used for 2-step rollout loss")
+    parser.add_argument("--stop-grad-mse", action="store_true", help="ablation: apply stop-gradient to z_next in MSE target")
+    parser.add_argument("--no-action", action="store_true", help="ablation: zero out latent actions into predictor")
 
     # Losses: MSE (no stop-grad) + LeJEPA SIGReg + KL + end-to-end Decoder CE
     parser.add_argument("--sigreg-weight", type=float, default=0.05, help="LeJEPA SIGReg weight lambda (default: 0.05)")
@@ -277,6 +283,7 @@ def main():
     parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = compute from scaling laws)")
     parser.add_argument("--target-flops", type=float, default=-1.0, help="calculate num_iterations to reach target_flops (-1 = disable)")
     parser.add_argument("--target-param-data-ratio", type=float, default=12, help="calculate num_iterations to maintain data:param ratio (Nanochat standard: 12)")
+    parser.add_argument("--max-epochs", type=int, default=0, help="hard cap on dataset epochs to prevent overtraining (0 = unlimited, 1 = stop cleanly at end of epoch 1)")
 
     # Optimization (exact Nanochat standard batch size & scaling laws)
     parser.add_argument("--device-batch-size", type=int, default=32, help="per-device batch size (Nanochat standard: 32; 234GB GPU can use 64 or 128)")
@@ -388,6 +395,12 @@ def main():
             latent_dim=latent_dim,
             action_dim=args.action_dim,
             idm_hidden=idm_hidden,
+            action_fixed_std=args.action_fixed_std,
+            action_dropout=args.action_dropout,
+            rollout_weight=args.rollout_weight,
+            rollout_batch_frac=args.rollout_batch_frac,
+            stop_grad_mse=args.stop_grad_mse,
+            no_action=args.no_action,
             sigreg_weight=args.sigreg_weight,
             sigreg_num_slices=args.sigreg_slices,
             sigreg_num_knots=args.sigreg_knots,
@@ -624,7 +637,14 @@ def main():
     # -------------------------------------------------------------------------
     # Main Training Loop
     while True:
-        last_step = step == num_iterations
+        hit_max_epochs = (
+            args.max_epochs > 0
+            and isinstance(dataloader_state_dict, dict)
+            and dataloader_state_dict.get("epoch", 1) > args.max_epochs
+        )
+        last_step = (step == num_iterations) or hit_max_epochs
+        if hit_max_epochs and step < num_iterations:
+            print0(f"Reached --max-epochs={args.max_epochs} at step {step}; finishing cleanly without overtraining.")
         flops_so_far = flops_per_token * total_batch_size * step
 
         # Planning evaluation every `--eval-every` steps (default 500)
@@ -744,6 +764,7 @@ def main():
                 f"step {step:05d}/{num_iterations:05d} | "
                 f"tot={accum_metrics['total_loss']:.4f} | "
                 f"mse={accum_metrics['pred_mse']:.4f} | "
+                f"r_mse={accum_metrics['rollout_mse']:.4f} | "
                 f"ce={accum_metrics['ce_loss']:.4f} | "
                 f"sigreg={accum_metrics['sigreg']:.4f} | "
                 f"kl={accum_metrics['kl_raw']:.3f} | "
