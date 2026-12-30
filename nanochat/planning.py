@@ -261,7 +261,6 @@ def plan_token_goal_actions(
     faithfulness_weight: float = 1.0,
     goal_ce_margin: float = 0.20,
     zero_goal_actions: bool = False,
-    soft_goal: bool = False,
     seed: int = 42,
     prompt_ids: Optional[torch.Tensor] = None,
 ) -> dict:
@@ -320,162 +319,6 @@ def plan_token_goal_actions(
             goal_targets = goal_ids_det.expand(K, -1).reshape(K * G)
 
         T_ctx = z_ctx_det.size(1)
-
-        # ------------------------------------------------------------------
-        # Soft-Embedding Re-Encoded True a=0 Goal Planning (zero STE, zero hinge, zero steganography)
-        # ------------------------------------------------------------------
-        if soft_goal and H > G and prompt_ids_expanded is not None:
-            n_bridge = H - G
-            V = model.config.vocab_size
-            with torch.no_grad():
-                wte_w = model.encoder.wte.weight[:V].detach().to(COMPUTE_DTYPE)  # (V, enc_D)
-                emb_prompt = model.encoder.wte(prompt_ids_expanded).detach().to(COMPUTE_DTYPE)  # (K, T_ctx, enc_D)
-                goal_ids_exp = goal_ids_det.expand(K, -1)
-                emb_goal_prefix = (
-                    model.encoder.wte(goal_ids_exp[:, :-1]).detach().to(COMPUTE_DTYPE)
-                    if G > 1
-                    else None
-                )
-                a_zero_full = torch.zeros((K, T_ctx + H - 1, action_dim), device=device, dtype=COMPUTE_DTYPE)
-                ctx_pred_ids = (
-                    model.decode(z_pred_ctx_expanded).argmax(dim=-1)
-                    if z_pred_ctx_expanded is not None
-                    else None
-                )
-
-            gen = torch.Generator(device=device)
-            gen.manual_seed(seed)
-            init_a = torch.randn((K, n_bridge, action_dim), generator=gen, device=device, dtype=torch.float32) * 0.25
-            init_a[0].zero_()
-            actions = nn.Parameter(init_a)
-
-            opt = torch.optim.Adam([actions], lr=plan_lr)
-            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(plan_steps, 1), eta_min=plan_lr * 0.1)
-
-            init_goal_ce = None
-            for step_idx in range(plan_steps):
-                opt.zero_grad(set_to_none=True)
-                # Smoothly anneal soft-embedding temperature 1.0 -> 0.3 (analytic grads, no STE)
-                frac = step_idx / max(plan_steps - 1, 1)
-                tau = 1.0 - 0.7 * frac
-
-                z_bridge = rollout_world_model(model, z_last_expanded, actions, cache=cache_expanded)
-                z_b_dec = (
-                    torch.cat([z_pred_ctx_expanded, z_bridge], dim=1)
-                    if z_pred_ctx_expanded is not None
-                    else z_bridge
-                )
-                bridge_logits = model.decode(z_b_dec)[:, -n_bridge:, :]  # (K, n_bridge, V) fp32
-                p_a_soft = F.softmax(bridge_logits / tau, dim=-1)  # (K, n_bridge, V)
-                emb_bridge = p_a_soft.to(wte_w.dtype) @ wte_w  # (K, n_bridge, enc_D)
-
-                emb_all = (
-                    torch.cat([emb_prompt, emb_bridge, emb_goal_prefix], dim=1)
-                    if emb_goal_prefix is not None
-                    else torch.cat([emb_prompt, emb_bridge], dim=1)
-                )
-                z_re = model.encoder(inputs_embeds=emb_all)
-                z_pred_0 = model.predictor(z_re, a_zero_full, cache=None, use_cache=False)
-                logits_0 = model.decoder(z_pred_0)  # (K, T_ctx + H - 1, V) fp32
-
-                # 1) Un-hinged soft re-encoded a=0 goal CE (~ true_goal_CE as tau -> 0.3)
-                goal_ce = F.cross_entropy(
-                    logits_0[:, -G:, :].reshape(K * G, -1),
-                    goal_targets,
-                    reduction="none",
-                ).view(K, G).mean(dim=1)  # (K,)
-                if step_idx == 0:
-                    init_goal_ce = float(goal_ce.min().item())
-
-                # 2) Action prior + CFG self-prior bridging fluency H(p_a, sg(p_0))
-                prior_pen = 0.5 * actions.square().sum(dim=-1).mean(dim=1)
-                loss_k = goal_ce + prior_weight * prior_pen
-                if fluency_weight > 0.0:
-                    bridge_prior_logp = F.log_softmax(
-                        logits_0[:, T_ctx - 1:T_ctx - 1 + n_bridge, :].detach(), dim=-1
-                    )
-                    bridge_p = F.softmax(bridge_logits, dim=-1)
-                    fluency_ce = -(bridge_p * bridge_prior_logp).sum(dim=-1).mean(dim=1)
-                    loss_k = loss_k + fluency_weight * fluency_ce
-
-                loss_k.sum().backward()
-                torch.nn.utils.clip_grad_norm_([actions], max_norm=5.0)
-                opt.step()
-                scheduler.step()
-
-            # Evaluate EXACT discrete re-encoded a=0 goal CE for final selection & metrics
-            with torch.no_grad():
-                z_bridge_final = rollout_world_model(model, z_last_expanded, actions, cache=cache_expanded)
-                z_b_dec_final = (
-                    torch.cat([z_pred_ctx_expanded, z_bridge_final], dim=1)
-                    if z_pred_ctx_expanded is not None
-                    else z_bridge_final
-                )
-                bridge_logits_final = model.decode(z_b_dec_final)[:, -n_bridge:, :]
-                bridge_ids_final = bridge_logits_final.argmax(dim=-1)  # (K, n_bridge)
-                full_ids_0 = (
-                    torch.cat([prompt_ids_expanded, bridge_ids_final, goal_ids_exp[:, :-1]], dim=1)
-                    if G > 1
-                    else torch.cat([prompt_ids_expanded, bridge_ids_final], dim=1)
-                )
-                z_re_final = model.encoder(full_ids_0)
-                z_pred_0_final = model.predictor(z_re_final, a_zero_full, cache=None, use_cache=False)
-                logits_0_final = model.decoder(z_pred_0_final)  # (K, T_ctx + H - 1, V)
-
-                final_ces = F.cross_entropy(
-                    logits_0_final[:, -G:, :].reshape(K * G, -1),
-                    goal_targets,
-                    reduction="none",
-                ).view(K, G).mean(dim=1)
-                final_prior = 0.5 * actions.square().sum(dim=-1).mean(dim=1)
-                final_bridge_ce = F.cross_entropy(
-                    logits_0_final[:, T_ctx - 1:T_ctx - 1 + n_bridge, :].reshape(K * n_bridge, -1),
-                    bridge_ids_final.reshape(K * n_bridge),
-                    reduction="none",
-                ).view(K, n_bridge).mean(dim=1)
-                final_total = final_ces + prior_weight * final_prior + fluency_weight * final_bridge_ce
-
-                goal_pred_ids = logits_0_final[:, -G:, :].argmax(dim=-1)  # (K, G)
-                hits = (goal_pred_ids == goal_ids_det).all(dim=1)
-                if hits.any():
-                    masked_total = torch.where(hits, final_total, torch.full_like(final_total, float("inf")))
-                    best_idx = int(masked_total.argmin().item())
-                else:
-                    best_idx = int(final_total.argmin().item())
-
-                final_goal_ce = float(final_ces[best_idx].item())
-                if init_goal_ce is None:
-                    init_goal_ce = final_goal_ce
-                best_act_opt = actions.detach()[best_idx:best_idx + 1]
-                best_actions = torch.cat(
-                    [best_act_opt, torch.zeros((1, G, action_dim), device=device, dtype=best_act_opt.dtype)],
-                    dim=1,
-                )
-                best_z_traj = torch.cat(
-                    [z_bridge_final[best_idx:best_idx + 1], z_pred_0_final[best_idx:best_idx + 1, -G:, :]],
-                    dim=1,
-                ).detach()
-                tail_ids_best = torch.cat([bridge_ids_final[best_idx], goal_pred_ids[best_idx]], dim=0)
-                best_pred_ids = (
-                    torch.cat([ctx_pred_ids[best_idx], tail_ids_best], dim=0).detach()
-                    if ctx_pred_ids is not None
-                    else tail_ids_best.detach()
-                )
-                goal_hit = bool(hits[best_idx].item())
-                action_norm = float(best_act_opt.norm(dim=-1).mean().item())
-
-            reduction = 100.0 * (init_goal_ce - final_goal_ce) / max(init_goal_ce, 1e-8)
-            return {
-                "best_z_traj": best_z_traj,
-                "z_pred_ctx": z_pred_ctx_det,
-                "best_actions": best_actions,
-                "best_pred_ids": best_pred_ids,
-                "init_goal_ce": init_goal_ce,
-                "final_goal_ce": final_goal_ce,
-                "ce_reduction_pct": reduction,
-                "goal_hit": goal_hit,
-                "action_norm": action_norm,
-            }
 
         def _compute_reg_pen(z_traj_cur: torch.Tensor, logits_cur: torch.Tensor) -> torch.Tensor:
             """
@@ -693,7 +536,6 @@ def plan_text_prompt_to_goal(
     faithfulness_weight: float = 1.0,
     goal_ce_margin: float = 0.20,
     zero_goal_actions: bool = False,
-    soft_goal: bool = False,
     seed: int = 42,
 ) -> PlanResult:
     """
@@ -729,7 +571,6 @@ def plan_text_prompt_to_goal(
         faithfulness_weight=faithfulness_weight,
         goal_ce_margin=goal_ce_margin,
         zero_goal_actions=zero_goal_actions,
-        soft_goal=soft_goal,
         seed=seed,
         prompt_ids=prompt_t,
     )

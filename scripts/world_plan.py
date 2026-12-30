@@ -280,7 +280,6 @@ def run_receding_horizon_plan(
     faithfulness_weight: float = 1.0,
     goal_ce_margin: float = 0.20,
     zero_goal_actions: bool = False,
-    soft_goal: bool = False,
     seed: int = 42,
     verbose: bool = True,
 ) -> RecedingPlanOutput:
@@ -361,7 +360,6 @@ def run_receding_horizon_plan(
             faithfulness_weight=faithfulness_weight,
             goal_ce_margin=goal_ce_margin,
             zero_goal_actions=zero_goal_actions,
-            soft_goal=soft_goal,
             seed=seed + r * 997,
             prompt_ids=ctx_t,
         )
@@ -470,7 +468,7 @@ def run_single_test(
         f"MODE   : {mode_desc} | restarts={args.plan_restarts} | steps={args.plan_steps} "
         f"| lr={args.plan_lr} | beta={args.prior_weight} | fluency={args.fluency_weight} "
         f"| faith={args.faithfulness_weight} | margin={args.goal_ce_margin}"
-        + (" | SOFT-TRUE-GOAL" if args.soft_goal else (" | ZERO-GOAL-ACTIONS" if args.zero_goal_actions else ""))
+        + (" | ZERO-GOAL-ACTIONS" if args.zero_goal_actions else "")
     )
     print("-" * 80)
 
@@ -493,7 +491,6 @@ def run_single_test(
         faithfulness_weight=args.faithfulness_weight,
         goal_ce_margin=args.goal_ce_margin,
         zero_goal_actions=args.zero_goal_actions,
-        soft_goal=args.soft_goal,
         seed=args.seed,
         verbose=True,
     )
@@ -593,7 +590,6 @@ def main():
     parser.add_argument("--faithfulness-weight", type=float, default=1.0, help="re-encoding faithfulness MSE(z_bridge, sg(Encoder(decode(z_bridge)))) (default: 1.0)")
     parser.add_argument("--goal-ce-margin", type=float, default=0.20, help="per-token goal CE hinge margin (0 disables; 0.20 => p >= 82%% guaranteed argmax hit)")
     parser.add_argument("--zero-goal-actions", action="store_true", help="ablation: clamp final G goal actions to a=0 so only bridging actions steer toward goal")
-    parser.add_argument("--soft-goal", action="store_true", help="soft-embedding re-encoded true a=0 goal loss (zero STE, zero hinge, zero steganography)")
     parser.add_argument("--seed", type=int, default=42, help="random seed")
 
     # Baseline comparisons

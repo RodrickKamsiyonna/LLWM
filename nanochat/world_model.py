@@ -582,22 +582,12 @@ class CausalTextEncoder(nn.Module):
         self.register_buffer("cos", cos, persistent=False)
         self.register_buffer("sin", sin, persistent=False)
 
-    def forward(
-        self,
-        token_ids: Optional[torch.Tensor] = None,
-        inputs_embeds: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        if inputs_embeds is not None:
-            B, T, _ = inputs_embeds.shape
-            raw_x = inputs_embeds
-        else:
-            assert token_ids is not None, "Provide either token_ids or inputs_embeds"
-            B, T = token_ids.shape
-            raw_x = self.wte(token_ids)
+    def forward(self, token_ids: torch.Tensor) -> torch.Tensor:
+        B, T = token_ids.shape
         assert T <= self.cos.size(1), f"Sequence length {T} exceeds encoder rotary cache {self.cos.size(1)}"
         cos_sin = (self.cos[:, :T], self.sin[:, :T])
 
-        x = norm(raw_x.to(COMPUTE_DTYPE))
+        x = norm(self.wte(token_ids).to(COMPUTE_DTYPE))
         if T > 1:
             gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :self.smear_channels]))
             x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
