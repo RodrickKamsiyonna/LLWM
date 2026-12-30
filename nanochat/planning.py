@@ -257,10 +257,9 @@ def plan_token_goal_actions(
     plan_steps: int = 80,
     plan_lr: float = 0.05,
     prior_weight: float = 5e-3,
-    fluency_weight: float = 0.15,
-    goal_ce_margin: float = 0.20,
-    faithfulness_weight: float = 0.5,
-    zero_goal_actions: bool = False,
+    fluency_weight: float = 0.3,
+    faithfulness_weight: float = 2.0,
+    zero_goal_actions: bool = True,
     seed: int = 42,
     prompt_ids: Optional[torch.Tensor] = None,
 ) -> dict:
@@ -445,26 +444,18 @@ def plan_token_goal_actions(
             opt.zero_grad(set_to_none=True)
             z_traj, logits = _forward_rollout(actions)  # (K, H, D_z), (K, T_dec, V) fp32
             goal_logits = logits[:, -G:, :]  # (K, G, V)
-            goal_ce_per_tok = F.cross_entropy(
+            goal_ce = F.cross_entropy(
                 goal_logits.reshape(K * G, -1),
                 goal_targets,
                 reduction="none",
-            ).view(K, G)  # (K, G)
-            goal_ce = goal_ce_per_tok.mean(dim=1)  # (K,)
+            ).view(K, G).mean(dim=1)  # (K,)
             if step_idx == 0:
                 init_goal_ce = float(goal_ce.min().item())
-            # Per-token hinge margin stops over-crushing goal CE once every goal token
-            # exceeds exp(-margin) prob (e.g. margin=0.20 => p >= 81.9% -> guaranteed argmax hit)
-            goal_loss = (
-                F.relu(goal_ce_per_tok - goal_ce_margin).mean(dim=1)
-                if goal_ce_margin > 0.0
-                else goal_ce
-            )
             # Sum over action_dim so prior_weight matches training N(0, I) KL scale
             prior_pen = 0.5 * actions.square().sum(dim=-1).mean(dim=1)  # (K,)
             # Optional bridging fluency & re-encoding faithfulness regularization
             reg_pen = _compute_reg_pen(z_traj, logits) if (fluency_weight > 0.0 or faithfulness_weight > 0.0) else torch.zeros_like(goal_ce)
-            loss = (goal_loss + prior_weight * prior_pen + reg_pen).sum()
+            loss = (goal_ce + prior_weight * prior_pen + reg_pen).sum()
             loss.backward()
             torch.nn.utils.clip_grad_norm_([actions], max_norm=5.0)
             opt.step()
@@ -473,24 +464,18 @@ def plan_token_goal_actions(
         with torch.no_grad():
             z_traj_final, logits_final = _forward_rollout(actions)
             goal_logits_final = logits_final[:, -G:, :]
-            final_ces_per_tok = F.cross_entropy(
+            final_ces = F.cross_entropy(
                 goal_logits_final.reshape(K * G, -1),
                 goal_targets,
                 reduction="none",
-            ).view(K, G)  # (K, G)
-            final_ces = final_ces_per_tok.mean(dim=1)  # (K,)
-            final_goal_loss = (
-                F.relu(final_ces_per_tok - goal_ce_margin).mean(dim=1)
-                if goal_ce_margin > 0.0
-                else final_ces
-            )
+            ).view(K, G).mean(dim=1)  # (K,)
             final_prior = 0.5 * actions.square().sum(dim=-1).mean(dim=1)
             final_reg = (
                 _compute_reg_pen(z_traj_final, logits_final)
                 if (fluency_weight > 0.0 or faithfulness_weight > 0.0)
                 else torch.zeros_like(final_ces)
             )
-            final_total = final_goal_loss + prior_weight * final_prior + final_reg
+            final_total = final_ces + prior_weight * final_prior + final_reg
             # Prefer restarts that hit the exact goal with lowest total (goal + prior + fluency) loss
             pred_ids_all = logits_final.argmax(dim=-1)  # (K, T_dec)
             hits = (pred_ids_all[:, -G:] == goal_ids_det).all(dim=1)  # (K,)
@@ -541,10 +526,9 @@ def plan_text_prompt_to_goal(
     plan_steps: int = 80,
     plan_lr: float = 0.05,
     prior_weight: float = 5e-3,
-    fluency_weight: float = 0.15,
-    goal_ce_margin: float = 0.20,
-    faithfulness_weight: float = 0.5,
-    zero_goal_actions: bool = False,
+    fluency_weight: float = 0.3,
+    faithfulness_weight: float = 2.0,
+    zero_goal_actions: bool = True,
     seed: int = 42,
 ) -> PlanResult:
     """
@@ -577,7 +561,6 @@ def plan_text_prompt_to_goal(
         plan_lr=plan_lr,
         prior_weight=prior_weight,
         fluency_weight=fluency_weight,
-        goal_ce_margin=goal_ce_margin,
         faithfulness_weight=faithfulness_weight,
         zero_goal_actions=zero_goal_actions,
         seed=seed,
