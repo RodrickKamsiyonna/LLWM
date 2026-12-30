@@ -311,7 +311,10 @@ def main():
     parser.add_argument("--plan-restarts", type=int, default=4, help="parallel candidate action sequences per plan")
     parser.add_argument("--plan-steps", type=int, default=80, help="Adam optimization steps per plan")
     parser.add_argument("--plan-lr", type=float, default=0.05, help="Adam learning rate for latent action planning")
-    parser.add_argument("--plan-prior-weight", type=float, default=5e-3, help="Gaussian prior regularization weight during planning")
+    parser.add_argument("--plan-prior-weight", type=float, default=0.05, help="Gaussian prior regularization weight during planning (default: 0.05)")
+    parser.add_argument("--plan-fluency-weight", type=float, default=0.3, help="CFG self-prior bridging fluency H(p_a, p_0) weight during eval planning (default: 0.3)")
+    parser.add_argument("--plan-faithfulness-weight", type=float, default=1.0, help="re-encoding faithfulness MSE weight during eval planning (default: 1.0)")
+    parser.add_argument("--plan-goal-ce-margin", type=float, default=0.20, help="per-token goal CE hinge margin during eval planning (default: 0.20)")
     parser.add_argument("--plan-prompt", action="append", default=[], help="custom planning test 'PROMPT||GOAL' or 'PROMPT||GOAL||HORIZON' (repeatable)")
 
     # Checkpointing & logging
@@ -667,6 +670,9 @@ def main():
                         plan_steps=args.plan_steps,
                         plan_lr=args.plan_lr,
                         plan_prior_weight=args.plan_prior_weight,
+                        plan_fluency_weight=args.plan_fluency_weight,
+                        plan_faithfulness_weight=args.plan_faithfulness_weight,
+                        plan_goal_ce_margin=args.plan_goal_ce_margin,
                         verbose=True,
                     )
                 em = eval_out["metrics"]

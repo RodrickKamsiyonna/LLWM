@@ -612,7 +612,10 @@ def evaluate_planning(
     plan_restarts: int = 4,
     plan_steps: int = 80,
     plan_lr: float = 0.05,
-    plan_prior_weight: float = 5e-3,
+    plan_prior_weight: float = 0.05,
+    plan_fluency_weight: float = 0.3,
+    plan_faithfulness_weight: float = 1.0,
+    plan_goal_ce_margin: float = 0.20,
     verbose: bool = True,
 ) -> dict:
     """
@@ -721,11 +724,13 @@ def evaluate_planning(
                     print0(f"    GT  : {gt_txt!r}")
                     print0(f"    PLAN: {plan_txt!r}")
 
-    # 2. Text prompt -> goal token(s) planning (via differentiable decoder CE)
+    # 2. Text prompt -> goal token(s) planning (via differentiable decoder CE + CFG self-prior + faithfulness)
     prompt_list = DEFAULT_PLAN_PROMPTS if prompts is None else prompts
     prompt_results: list[PlanResult] = []
     if prompt_list:
         p_init, p_final, p_red, p_hits = [], [], [], []
+        p_true_bridge, p_true_goal = [], []
+        dev = model.get_device()
         for idx, (prompt_str, goal_str, h_override) in enumerate(prompt_list):
             h_use = h_override if h_override > 0 else plan_horizon
             res = plan_text_prompt_to_goal(
@@ -738,6 +743,9 @@ def evaluate_planning(
                 plan_steps=plan_steps,
                 plan_lr=plan_lr,
                 prior_weight=plan_prior_weight,
+                fluency_weight=plan_fluency_weight,
+                faithfulness_weight=plan_faithfulness_weight,
+                goal_ce_margin=plan_goal_ce_margin,
                 seed=42 + idx,
             )
             prompt_results.append(res)
@@ -745,11 +753,34 @@ def evaluate_planning(
             p_final.append(res.final_goal_ce)
             p_red.append(res.ce_reduction_pct)
             p_hits.append(1.0 if res.goal_hit else 0.0)
+
+            # Re-encoded a=0 check: true bridge fluency & true causal goal CE
+            with torch.no_grad():
+                p_ids = tokenizer.encode(prompt_str, prepend=bos_id)
+                g_ids = tokenizer.encode(goal_str)
+                b_len = max(0, res.horizon - len(g_ids))
+                b_ids = tokenizer.encode(res.decoded_plan)[:b_len]
+                full_ids = p_ids + b_ids + g_ids
+                x_ev = torch.tensor([full_ids[:-1]], dtype=torch.long, device=dev)
+                y_ev = torch.tensor([full_ids[1:]], dtype=torch.long, device=dev)
+                z_ev = model.encode(x_ev)
+                a0_ev = torch.zeros((1, z_ev.size(1), model.config.action_dim), device=dev, dtype=z_ev.dtype)
+                logits_ev = model.decoder(model.predictor(z_ev, a0_ev))
+                ce_ev = F.cross_entropy(logits_ev.view(-1, logits_ev.size(-1)), y_ev.view(-1), reduction="none")
+                n_p = len(p_ids) - 1
+                n_b = len(b_ids)
+                n_g = len(g_ids)
+                tb_ce = float(ce_ev[n_p:n_p + n_b].mean().item()) if n_b > 0 else 0.0
+                tg_ce = float(ce_ev[n_p + n_b:n_p + n_b + n_g].mean().item()) if n_g > 0 else 0.0
+            p_true_bridge.append(tb_ce)
+            p_true_goal.append(tg_ce)
+
             if verbose:
                 print0(
                     f"  [Prompt Plan] prompt={res.prompt!r} -> goal={res.goal!r} (H={res.horizon}) | "
                     f"ce: {res.init_goal_ce:.4f} -> {res.final_goal_ce:.4f} ({res.ce_reduction_pct:+.1f}%) | "
-                    f"hit={res.goal_hit}"
+                    f"hit={res.goal_hit} | ||a||={res.action_norm:.2f} | "
+                    f"true_a0(bridge={tb_ce:.2f}, goal={tg_ce:.2f})"
                 )
                 print0(
                     f"    PLANNED: {res.prompt + res.decoded_plan!r}  "
@@ -760,6 +791,8 @@ def evaluate_planning(
         eval_metrics["plan/prompt_final_goal_ce"] = sum(p_final) / len(p_final)
         eval_metrics["plan/prompt_ce_reduction_pct"] = sum(p_red) / len(p_red)
         eval_metrics["plan/prompt_goal_hit_rate"] = sum(p_hits) / len(p_hits)
+        eval_metrics["plan/prompt_true_bridge_ce"] = sum(p_true_bridge) / len(p_true_bridge)
+        eval_metrics["plan/prompt_true_goal_ce"] = sum(p_true_goal) / len(p_true_goal)
 
     if was_training:
         model.train()
