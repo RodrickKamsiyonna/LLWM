@@ -254,6 +254,7 @@ def plan_token_goal_actions(
     prior_weight: float = 5e-3,
     fluency_weight: float = 0.15,
     seed: int = 42,
+    prompt_ids: Optional[torch.Tensor] = None,
 ) -> dict:
     """
     Gradient-based latent action planning toward discrete goal token(s) via
@@ -295,6 +296,11 @@ def plan_token_goal_actions(
         with torch.no_grad():
             z_ctx_det = z_ctx.detach()
             z_ctx_expanded = z_ctx_det.expand(K, -1, -1)
+            prompt_ids_expanded = (
+                None
+                if prompt_ids is None
+                else prompt_ids.detach().to(device=device, dtype=torch.long).expand(K, -1)
+            )
             goal_ids_det = goal_ids.detach().to(device=device, dtype=torch.long)  # (1, G)
             z_pred_ctx, base_cache_raw = prefill_context_cache(model, z_ctx_det, return_pred=True)
             z_pred_ctx_det = None if z_pred_ctx is None else z_pred_ctx.detach()
@@ -309,10 +315,16 @@ def plan_token_goal_actions(
             pen = (z_traj_cur.float().std(dim=-1) - 1.0).square().mean(dim=1)
             if H > G:
                 # 1-step self-prior fluency on bridging tokens [0 .. H-G-1]:
-                # Query the world model's own a=0 next-token prior p_0(. | z_<=h) in one
-                # detached causal pass matching training's a=0 dropout distribution.
+                # Query the world model's own a=0 next-token prior p_0(. | x_<=h).
+                # When prompt_ids is provided, re-encode the current discrete planned prefix
+                # through Encoder so p_0 always sees 100% on-manifold latents (no rollout drift).
                 with torch.no_grad():
-                    z_prior_in = torch.cat([z_ctx_expanded, z_traj_cur[:, :-1].detach()], dim=1)
+                    if prompt_ids_expanded is not None:
+                        traj_ids = logits_cur[:, -H:-1, :].argmax(dim=-1)  # (K, H - 1)
+                        prior_ids = torch.cat([prompt_ids_expanded, traj_ids], dim=1)  # (K, T_ctx + H - 1)
+                        z_prior_in = model.encode(prior_ids)
+                    else:
+                        z_prior_in = torch.cat([z_ctx_expanded, z_traj_cur[:, :-1].detach()], dim=1)
                     a_zero_all = torch.zeros(
                         (K, z_prior_in.size(1), action_dim),
                         device=device,
@@ -328,10 +340,10 @@ def plan_token_goal_actions(
                 bridge_logp = F.log_softmax(bridge_logits, dim=-1)
                 bridge_p = bridge_logp.exp()
                 # Mode-seeking H(p_a, p_0) = H(p_a) + KL(p_a || p_0) commits sharply to high-prior
-                # tokens; 0.3 * H(p_0, p_a) prevents vanishing gradients if p_a starts off-support.
+                # tokens; 0.15 * H(p_0, p_a) prevents vanishing gradients if p_a starts off-support.
                 rev_ce = -(bridge_p * bridge_prior_logp).sum(dim=-1).mean(dim=1)
                 fwd_ce = -(bridge_prior_p * bridge_logp).sum(dim=-1).mean(dim=1)
-                pen = pen + (0.7 * rev_ce + 0.3 * fwd_ce)
+                pen = pen + (0.85 * rev_ce + 0.15 * fwd_ce)
             return pen
 
         # Initialize candidate actions: restart 0 starts at prior mean 0, rest small Gaussian noise
@@ -472,6 +484,7 @@ def plan_text_prompt_to_goal(
         prior_weight=prior_weight,
         fluency_weight=fluency_weight,
         seed=seed,
+        prompt_ids=prompt_t,
     )
 
     z_pred_ctx = plan["z_pred_ctx"]

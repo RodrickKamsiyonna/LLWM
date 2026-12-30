@@ -163,6 +163,30 @@ def rollout_baseline(
     return tail_ids, tail_text
 
 
+@torch.no_grad()
+def rollout_reencoded_zero_baseline(
+    model: LatentWorldModel,
+    tokenizer,
+    prompt_ids: list[int],
+    horizon: int,
+) -> tuple[list[int], str]:
+    """Autoregressive 1-step a=0 baseline with discrete re-encoding at each step."""
+    device = model.get_device()
+    bos_id = tokenizer.get_bos_token_id()
+    ids = list(prompt_ids)
+    tail_ids: list[int] = []
+    for _ in range(horizon):
+        x = torch.tensor([ids], dtype=torch.long, device=device)
+        z = model.encode(x)
+        a0 = torch.zeros((1, z.size(1), model.config.action_dim), device=device, dtype=z.dtype)
+        zp = model.predictor(z, a0)
+        nxt = int(model.decoder(zp)[0, -1].argmax().item())
+        ids.append(nxt)
+        tail_ids.append(nxt)
+    tail_text = tokenizer.decode([t for t in tail_ids if t != bos_id])
+    return tail_ids, tail_text
+
+
 # -----------------------------------------------------------------------------
 # Single-shot and Receding-Horizon (MPC) Planning
 
@@ -301,6 +325,7 @@ def run_receding_horizon_plan(
             prior_weight=prior_weight,
             fluency_weight=fluency_weight,
             seed=seed + r * 997,
+            prompt_ids=ctx_t,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -435,8 +460,11 @@ def run_single_test(
         total_gen = max(1, len(out.committed_ids))
         if args.compare_zero:
             _, zero_text = rollout_baseline(model, tokenizer, prompt_ids, horizon=total_gen, prior_std=0.0)
-            print(f"ZERO-ACTION BASELINE (a=0, {total_gen} tok):")
+            print(f"ZERO-ACTION BASELINE (open-loop a=0, {total_gen} tok):")
             print(f"  {(prompt + zero_text)!r}")
+            _, reenc_text = rollout_reencoded_zero_baseline(model, tokenizer, prompt_ids, horizon=total_gen)
+            print(f"ZERO-ACTION BASELINE (re-encoded a=0, {total_gen} tok):")
+            print(f"  {(prompt + reenc_text)!r}")
         for s_idx in range(args.compare_prior):
             _, prior_text = rollout_baseline(
                 model, tokenizer, prompt_ids, horizon=total_gen, prior_std=1.0, seed=args.seed + 100 + s_idx
