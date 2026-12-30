@@ -101,7 +101,8 @@ def rollout_world_model(
     z_last: torch.Tensor,
     planned_actions: torch.Tensor,
     cache: Optional[RolloutCache] = None,
-) -> torch.Tensor:
+    return_cache: bool = False,
+):
     """
     Differentiable autoregressive latent-space rollout through the main Transformer.
 
@@ -110,9 +111,10 @@ def rollout_world_model(
         z_last: Last context latent of shape (B, 1, latent_dim).
         planned_actions: Action sequence to execute of shape (B, H, action_dim).
         cache: Prefilled functional RolloutCache for context positions 0..T_ctx-2.
+        return_cache: If True, returns (z_traj, cur_cache).
 
     Returns:
-        z_traj: Predicted future latents of shape (B, H, latent_dim).
+        z_traj: Predicted future latents of shape (B, H, latent_dim) (or tuple with cache).
     """
     H = planned_actions.size(1)
     z_cur = z_last.to(COMPUTE_DTYPE)
@@ -123,7 +125,10 @@ def rollout_world_model(
         z_next, cur_cache = model.predictor(z_cur, a_cur, cache=cur_cache, use_cache=True)
         preds.append(z_next)
         z_cur = z_next
-    return torch.cat(preds, dim=1)
+    z_traj = torch.cat(preds, dim=1)
+    if return_cache:
+        return z_traj, cur_cache
+    return z_traj
 
 
 def _freeze_model_params(model: nn.Module) -> list[bool]:
@@ -254,6 +259,7 @@ def plan_token_goal_actions(
     prior_weight: float = 5e-3,
     fluency_weight: float = 0.15,
     goal_ce_margin: float = 0.20,
+    zero_goal_actions: bool = False,
     seed: int = 42,
     prompt_ids: Optional[torch.Tensor] = None,
 ) -> dict:
@@ -312,8 +318,9 @@ def plan_token_goal_actions(
             goal_targets = goal_ids_det.expand(K, -1).reshape(K * G)
 
         def _compute_fluency_pen(z_traj_cur: torch.Tensor, logits_cur: torch.Tensor) -> torch.Tensor:
-            # Keep rolled-out latents near SIGReg's unit variance (prevents rollout shrinkage)
-            pen = (z_traj_cur.float().std(dim=-1) - 1.0).square().mean(dim=1)
+            # Keep rolled-out action-driven latents near SIGReg's unit variance
+            z_for_std = z_traj_cur[:, :H - G] if (zero_goal_actions and H > G) else z_traj_cur
+            pen = (z_for_std.float().std(dim=-1) - 1.0).square().mean(dim=1)
             if H > G:
                 # 1-step self-prior fluency on bridging tokens [0 .. H-G-1]:
                 # Query the world model's own a=0 next-token prior p_0(. | x_<=h).
@@ -347,10 +354,63 @@ def plan_token_goal_actions(
                 pen = pen + (0.85 * rev_ce + 0.15 * fwd_ce)
             return pen
 
+        use_zero_goal = bool(zero_goal_actions and H > G)
+        B_len = (H - G) if use_zero_goal else H
+        goal_zero_actions = (
+            torch.zeros((K, G, action_dim), device=device, dtype=COMPUTE_DTYPE)
+            if use_zero_goal
+            else None
+        )
+        goal_ids_exp = goal_ids_det.expand(K, -1)
+
+        def _forward_rollout(act_param: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            """Roll out candidate actions and decode logits; supports zero_goal_actions causal bridge mode."""
+            if not use_zero_goal:
+                z_traj_cur = rollout_world_model(model, z_last_expanded, act_param, cache=cache_expanded)
+                z_for_dec_cur = (
+                    torch.cat([z_pred_ctx_expanded, z_traj_cur], dim=1)
+                    if z_pred_ctx_expanded is not None
+                    else z_traj_cur
+                )
+                return z_traj_cur, model.decode(z_for_dec_cur)
+
+            # Causal bridge planning: optimize ONLY bridging actions a_{0..H-G-1},
+            # then evaluate the final G goal steps with a_goal = 0 (un-cheat-able goal likelihood!).
+            z_bridge, bridge_cache = rollout_world_model(
+                model, z_last_expanded, act_param, cache=cache_expanded, return_cache=True
+            )
+            if G == 1:
+                z_goal_chunk = z_bridge[:, -1:]
+                z_goal_pred = model.predictor(z_goal_chunk, goal_zero_actions, cache=bridge_cache, use_cache=False)
+            elif prompt_ids_expanded is not None:
+                # Teacher-force goal prefix latents via Encoder (no open-loop a=0 drift for G>1);
+                # gradients flow from ALL G goal logits back through Predictor's KV cache into z_bridge!
+                with torch.no_grad():
+                    z_b_dec = (
+                        torch.cat([z_pred_ctx_expanded, z_bridge.detach()], dim=1)
+                        if z_pred_ctx_expanded is not None
+                        else z_bridge.detach()
+                    )
+                    bridge_ids = model.decode(z_b_dec)[:, -B_len:, :].argmax(dim=-1)
+                    tf_ids = torch.cat([prompt_ids_expanded, bridge_ids, goal_ids_exp[:, :-1]], dim=1)
+                    z_goal_in = model.encode(tf_ids)[:, -(G - 1):, :]
+                z_goal_chunk = torch.cat([z_bridge[:, -1:], z_goal_in], dim=1)
+                z_goal_pred = model.predictor(z_goal_chunk, goal_zero_actions, cache=bridge_cache, use_cache=False)
+            else:
+                z_goal_pred = rollout_world_model(model, z_bridge[:, -1:], goal_zero_actions, cache=bridge_cache)
+
+            z_traj_cur = torch.cat([z_bridge, z_goal_pred], dim=1)
+            z_for_dec_cur = (
+                torch.cat([z_pred_ctx_expanded, z_traj_cur], dim=1)
+                if z_pred_ctx_expanded is not None
+                else z_traj_cur
+            )
+            return z_traj_cur, model.decode(z_for_dec_cur)
+
         # Initialize candidate actions: restart 0 starts at prior mean 0, rest small Gaussian noise
         gen = torch.Generator(device=device)
         gen.manual_seed(seed)
-        init_a = torch.randn((K, H, action_dim), generator=gen, device=device, dtype=torch.float32) * 0.25
+        init_a = torch.randn((K, B_len, action_dim), generator=gen, device=device, dtype=torch.float32) * 0.25
         init_a[0].zero_()
         actions = nn.Parameter(init_a)
 
@@ -360,13 +420,7 @@ def plan_token_goal_actions(
         init_goal_ce = None
         for step_idx in range(plan_steps):
             opt.zero_grad(set_to_none=True)
-            z_traj = rollout_world_model(model, z_last_expanded, actions, cache=cache_expanded)
-            z_for_dec = (
-                torch.cat([z_pred_ctx_expanded, z_traj], dim=1)
-                if z_pred_ctx_expanded is not None
-                else z_traj
-            )
-            logits = model.decode(z_for_dec)  # (K, T_dec, V) fp32
+            z_traj, logits = _forward_rollout(actions)  # (K, H, D_z), (K, T_dec, V) fp32
             goal_logits = logits[:, -G:, :]  # (K, G, V)
             goal_ce_per_tok = F.cross_entropy(
                 goal_logits.reshape(K * G, -1),
@@ -394,13 +448,7 @@ def plan_token_goal_actions(
             scheduler.step()
 
         with torch.no_grad():
-            z_traj_final = rollout_world_model(model, z_last_expanded, actions, cache=cache_expanded)
-            z_for_dec_final = (
-                torch.cat([z_pred_ctx_expanded, z_traj_final], dim=1)
-                if z_pred_ctx_expanded is not None
-                else z_traj_final
-            )
-            logits_final = model.decode(z_for_dec_final)  # (K, T_dec, V)
+            z_traj_final, logits_final = _forward_rollout(actions)
             goal_logits_final = logits_final[:, -G:, :]
             final_ces_per_tok = F.cross_entropy(
                 goal_logits_final.reshape(K * G, -1),
@@ -432,10 +480,15 @@ def plan_token_goal_actions(
             if init_goal_ce is None:
                 init_goal_ce = final_goal_ce
             best_z_traj = z_traj_final[best_idx:best_idx + 1].detach()
-            best_actions = actions.detach()[best_idx:best_idx + 1]
+            best_act_opt = actions.detach()[best_idx:best_idx + 1]
+            best_actions = (
+                torch.cat([best_act_opt, torch.zeros((1, G, action_dim), device=device, dtype=best_act_opt.dtype)], dim=1)
+                if use_zero_goal
+                else best_act_opt
+            )
             best_pred_ids = pred_ids_all[best_idx].detach()
             goal_hit = bool(hits[best_idx].item())
-            action_norm = float(best_actions.norm(dim=-1).mean().item())
+            action_norm = float(best_act_opt.norm(dim=-1).mean().item())
     finally:
         _restore_model_params(model, prev_req)
         if was_training:
@@ -467,6 +520,7 @@ def plan_text_prompt_to_goal(
     prior_weight: float = 5e-3,
     fluency_weight: float = 0.15,
     goal_ce_margin: float = 0.20,
+    zero_goal_actions: bool = False,
     seed: int = 42,
 ) -> PlanResult:
     """
@@ -500,6 +554,7 @@ def plan_text_prompt_to_goal(
         prior_weight=prior_weight,
         fluency_weight=fluency_weight,
         goal_ce_margin=goal_ce_margin,
+        zero_goal_actions=zero_goal_actions,
         seed=seed,
         prompt_ids=prompt_t,
     )

@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 import torch
+import torch.nn.functional as F
 
 from nanochat.common import COMPUTE_DTYPE, autodetect_device_type, get_base_dir
 from nanochat.planning import (
@@ -187,6 +188,35 @@ def rollout_reencoded_zero_baseline(
     return tail_ids, tail_text
 
 
+@torch.no_grad()
+def evaluate_true_zero_ce(
+    model: LatentWorldModel,
+    prompt_ids: list[int],
+    bridge_ids: list[int],
+    goal_ids: list[int],
+) -> tuple[float, float]:
+    """
+    Evaluate true re-encoded a=0 cross-entropy on [prompt, bridge, goal]:
+      - bridge_ce: unconditional LM surprisal of the planned bridging tokens
+      - goal_ce:   unconditional LM surprisal of the goal tokens GIVEN the planned bridge
+                   (zero action forcing — measures true causal goal likelihood!)
+    """
+    device = model.get_device()
+    full_ids = prompt_ids + bridge_ids + goal_ids
+    x = torch.tensor([full_ids[:-1]], dtype=torch.long, device=device)
+    y = torch.tensor([full_ids[1:]], dtype=torch.long, device=device)
+    z = model.encode(x)
+    a0 = torch.zeros((1, z.size(1), model.config.action_dim), device=device, dtype=z.dtype)
+    logits = model.decoder(model.predictor(z, a0))
+    ce_all = F.cross_entropy(logits.view(-1, logits.size(-1)), y.view(-1), reduction="none")
+    n_p = len(prompt_ids) - 1  # targets aligned to prompt[1:]
+    n_b = len(bridge_ids)
+    n_g = len(goal_ids)
+    bridge_ce = float(ce_all[n_p:n_p + n_b].mean().item()) if n_b > 0 else 0.0
+    goal_ce = float(ce_all[n_p + n_b:n_p + n_b + n_g].mean().item()) if n_g > 0 else 0.0
+    return bridge_ce, goal_ce
+
+
 # -----------------------------------------------------------------------------
 # Single-shot and Receding-Horizon (MPC) Planning
 
@@ -248,6 +278,7 @@ def run_receding_horizon_plan(
     prior_weight: float = 5e-3,
     fluency_weight: float = 0.15,
     goal_ce_margin: float = 0.20,
+    zero_goal_actions: bool = False,
     seed: int = 42,
     verbose: bool = True,
 ) -> RecedingPlanOutput:
@@ -326,6 +357,7 @@ def run_receding_horizon_plan(
             prior_weight=prior_weight,
             fluency_weight=fluency_weight,
             goal_ce_margin=goal_ce_margin,
+            zero_goal_actions=zero_goal_actions,
             seed=seed + r * 997,
             prompt_ids=ctx_t,
         )
@@ -430,7 +462,11 @@ def run_single_test(
     print("\n" + "=" * 80)
     print(f"PROMPT : {prompt!r} ({len(prompt_ids)} tok incl. BOS)")
     print(f"GOAL   : {goal!r} ({len(goal_ids)} tok: {goal_ids})")
-    print(f"MODE   : {mode_desc} | restarts={args.plan_restarts} | steps={args.plan_steps} | lr={args.plan_lr} | beta={args.prior_weight} | fluency={args.fluency_weight} | margin={args.goal_ce_margin}")
+    print(
+        f"MODE   : {mode_desc} | restarts={args.plan_restarts} | steps={args.plan_steps} "
+        f"| lr={args.plan_lr} | beta={args.prior_weight} | fluency={args.fluency_weight} "
+        f"| margin={args.goal_ce_margin}" + (" | ZERO-GOAL-ACTIONS" if args.zero_goal_actions else "")
+    )
     print("-" * 80)
 
     out = run_receding_horizon_plan(
@@ -450,6 +486,7 @@ def run_single_test(
         prior_weight=args.prior_weight,
         fluency_weight=args.fluency_weight,
         goal_ce_margin=args.goal_ce_margin,
+        zero_goal_actions=args.zero_goal_actions,
         seed=args.seed,
         verbose=True,
     )
@@ -458,6 +495,12 @@ def run_single_test(
     print(f"FINAL PLANNED ({len(out.committed_ids)} tok, {out.total_ms:.1f}ms, goal_reached={out.goal_reached}):")
     print(f"  {out.full_text!r}")
     print(f"  (generated tail: {out.committed_text!r})")
+
+    # True re-encoded a=0 evaluation: bridge fluency & un-cheat-able causal goal likelihood
+    bridge_only_ids = out.committed_ids[:-len(goal_ids)] if len(out.committed_ids) >= len(goal_ids) else out.committed_ids
+    true_b_ce, true_g_ce = evaluate_true_zero_ce(model, prompt_ids, bridge_only_ids, goal_ids)
+    print(f"TRUE a=0 EVAL (re-encoded, zero action forcing):")
+    print(f"  bridge_CE = {true_b_ce:.3f} | goal_CE(given planned bridge) = {true_g_ce:.3f}")
 
     if args.compare_zero or args.compare_prior > 0:
         total_gen = max(1, len(out.committed_ids))
@@ -541,6 +584,7 @@ def main():
     parser.add_argument("--prior-weight", type=float, default=5e-3, help="Gaussian prior penalty beta on actions (default: 5e-3)")
     parser.add_argument("--fluency-weight", type=float, default=0.15, help="bridging fluency & latent-std regularization during planning (default: 0.15)")
     parser.add_argument("--goal-ce-margin", type=float, default=0.20, help="per-token goal CE hinge margin (0 disables; 0.20 => p >= 82%% guaranteed argmax hit)")
+    parser.add_argument("--zero-goal-actions", action="store_true", help="causal bridge planning: clamp final G goal actions to a=0 so only bridging actions steer toward goal")
     parser.add_argument("--seed", type=int, default=42, help="random seed")
 
     # Baseline comparisons
