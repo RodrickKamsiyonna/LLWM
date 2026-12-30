@@ -277,7 +277,6 @@ def run_receding_horizon_plan(
     plan_lr: float = 0.05,
     prior_weight: float = 5e-3,
     fluency_weight: float = 0.15,
-    goal_ce_margin: float = 0.20,
     faithfulness_weight: float = 0.5,
     zero_goal_actions: bool = False,
     seed: int = 42,
@@ -357,7 +356,6 @@ def run_receding_horizon_plan(
             plan_lr=plan_lr,
             prior_weight=prior_weight,
             fluency_weight=fluency_weight,
-            goal_ce_margin=goal_ce_margin,
             faithfulness_weight=faithfulness_weight,
             zero_goal_actions=zero_goal_actions,
             seed=seed + r * 997,
@@ -467,7 +465,7 @@ def run_single_test(
     print(
         f"MODE   : {mode_desc} | restarts={args.plan_restarts} | steps={args.plan_steps} "
         f"| lr={args.plan_lr} | beta={args.prior_weight} | fluency={args.fluency_weight} "
-        f"| faith={args.faithfulness_weight} | margin={args.goal_ce_margin}"
+        f"| faith={args.faithfulness_weight}"
         + (" | ZERO-GOAL-ACTIONS" if args.zero_goal_actions else "")
     )
     print("-" * 80)
@@ -488,7 +486,6 @@ def run_single_test(
         plan_lr=args.plan_lr,
         prior_weight=args.prior_weight,
         fluency_weight=args.fluency_weight,
-        goal_ce_margin=args.goal_ce_margin,
         faithfulness_weight=args.faithfulness_weight,
         zero_goal_actions=args.zero_goal_actions,
         seed=args.seed,
@@ -586,8 +583,7 @@ def main():
     parser.add_argument("--plan-steps", type=int, default=80, help="Adam optimization steps per planning round (default: 80)")
     parser.add_argument("--plan-lr", type=float, default=0.05, help="Adam learning rate for action optimization (default: 0.05)")
     parser.add_argument("--prior-weight", type=float, default=5e-3, help="Gaussian prior penalty beta on actions (default: 5e-3)")
-    parser.add_argument("--fluency-weight", type=float, default=0.15, help="bridging fluency & latent-std regularization during planning (default: 0.15)")
-    parser.add_argument("--goal-ce-margin", type=float, default=0.20, help="per-token goal CE hinge margin (0 disables; 0.20 => p >= 82%% guaranteed argmax hit)")
+    parser.add_argument("--fluency-weight", type=float, default=0.15, help="CFG self-prior bridging fluency H(p_a, p_0) during planning (default: 0.15)")
     parser.add_argument("--faithfulness-weight", type=float, default=0.5, help="re-encoding faithfulness MSE(z_bridge, sg(Encoder(decode(z_bridge)))) to prevent latent steganography (default: 0.5)")
     parser.add_argument("--zero-goal-actions", action="store_true", help="causal bridge planning: clamp final G goal actions to a=0 so only bridging actions steer toward goal")
     parser.add_argument("--seed", type=int, default=42, help="random seed")
