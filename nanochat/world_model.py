@@ -1112,38 +1112,46 @@ class LatentWorldModel(nn.Module):
             z_curr, z_next, sample=sample_action
         )
 
-        # Apply optional no_action ablation or sequence-level action dropout (trains fluent a=0 prior)
+        # Apply optional no_action ablation or deterministic-count sequence-level action dropout
+        # (last n_drop sequences of the shuffled batch use a=0 -> fluent prior, zero variance noise)
+        B = z_curr.size(0)
         if cfg.no_action:
             action_eff = torch.zeros_like(action)
-        elif self.training and cfg.action_dropout > 0.0:
-            keep_mask = (torch.rand((z_curr.size(0), 1, 1), device=z.device) >= cfg.action_dropout).to(action.dtype)
-            action_eff = action * keep_mask
+            b_act = B
+        elif self.training and cfg.action_dropout > 0.0 and B >= 2:
+            n_drop = min(B - 1, max(1, int(round(B * cfg.action_dropout))))
+            b_act = B - n_drop
+            action_eff = torch.cat([action[:b_act], torch.zeros_like(action[b_act:])], dim=0)
         else:
             action_eff = action
+            b_act = B
 
         # 4. Main Transformer predicts next latent z_hat_{t+1} from (z_t, a_t) via AdaLN
         z_pred = self.predictor(z_curr, action_eff)  # (B, T, D_z)
 
-        # 5. MSE next-latent prediction loss in fp32 (live z_next by default; optional stop-grad ablation)
+        # 5. MSE next-latent prediction loss in fp32 ONLY on action-active sequences ([:b_act])
+        #    so unpredictable a=0 sequences do not pull Encoder to warp/collapse against SIGReg.
         z_target = z_next.detach() if cfg.stop_grad_mse else z_next
-        pred_loss = F.mse_loss(z_pred.float(), z_target.float())
+        pred_loss = F.mse_loss(z_pred[:b_act].float(), z_target[:b_act].float())
 
-        # 6. Causal Text Decoder sits on top of the main Transformer (end-to-end CE on z_pred)
+        # 6. Causal Text Decoder sits on top of the main Transformer (end-to-end CE on ALL sequences,
+        #    training both sharp a!=0 reconstruction and calibrated multimodal a=0 prior)
         logits = self.decoder(z_pred)  # (B, T, vocab_size) fp32
         ce_loss = F.cross_entropy(
             logits.reshape(-1, cfg.vocab_size),
             target_ids.reshape(-1),
         )
 
-        # 7. Optional 2-step autoregressive latent rollout loss on a sub-batch (eliminates exposure bias)
-        # Prepend z_0 (<|bos|>) so sequence length stays exact T (FP8/RoPE/BOS aligned)
+        # 7. Optional 2-step scheduled-sampling rollout loss on action-active sub-batch ([:b_roll]).
+        #    Inputs and targets are detached so rollout trains Predictor + Decoder against exposure
+        #    bias without adding extra non-SIGReg gradient pressure on Encoder.
         rollout_mse = torch.zeros((), device=z.device, dtype=torch.float32)
         rollout_ce = torch.zeros((), device=z.device, dtype=torch.float32)
         if self.training and cfg.rollout_weight > 0.0 and z_curr.size(1) >= 2:
-            b_roll = max(1, int(round(z_curr.size(0) * cfg.rollout_batch_frac)))
-            z_in_2 = torch.cat([z_curr[:b_roll, :1], z_pred[:b_roll, :-1]], dim=1)
-            z_pred_2 = self.predictor(z_in_2, action_eff[:b_roll])
-            rollout_mse = F.mse_loss(z_pred_2[:, 1:].float(), z_target[:b_roll, 1:].float())
+            b_roll = min(b_act, max(1, int(round(B * cfg.rollout_batch_frac))))
+            z_in_2 = torch.cat([z_curr[:b_roll, :1].detach(), z_pred[:b_roll, :-1].detach()], dim=1)
+            z_pred_2 = self.predictor(z_in_2, action_eff[:b_roll].detach())
+            rollout_mse = F.mse_loss(z_pred_2[:, 1:].float(), z_next[:b_roll, 1:].detach().float())
             if cfg.ce_weight > 0.0:
                 logits_2 = self.decoder(z_pred_2)
                 rollout_ce = F.cross_entropy(
