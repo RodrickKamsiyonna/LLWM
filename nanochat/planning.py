@@ -294,6 +294,7 @@ def plan_token_goal_actions(
     try:
         with torch.no_grad():
             z_ctx_det = z_ctx.detach()
+            z_ctx_expanded = z_ctx_det.expand(K, -1, -1)
             goal_ids_det = goal_ids.detach().to(device=device, dtype=torch.long)  # (1, G)
             z_pred_ctx, base_cache_raw = prefill_context_cache(model, z_ctx_det, return_pred=True)
             z_pred_ctx_det = None if z_pred_ctx is None else z_pred_ctx.detach()
@@ -302,6 +303,36 @@ def plan_token_goal_actions(
             cache_expanded = expand_cache(base_cache, K)
             z_last_expanded = z_ctx_det[:, -1:, :].expand(K, -1, -1).contiguous()
             goal_targets = goal_ids_det.expand(K, -1).reshape(K * G)
+
+        def _compute_fluency_pen(z_traj_cur: torch.Tensor, logits_cur: torch.Tensor) -> torch.Tensor:
+            # Keep rolled-out latents near SIGReg's unit variance (prevents rollout shrinkage)
+            pen = (z_traj_cur.float().std(dim=-1) - 1.0).square().mean(dim=1)
+            if H > G:
+                # 1-step self-prior fluency on bridging tokens [0 .. H-G-1]:
+                # Query the world model's own a=0 next-token prior p_0(. | z_<=h) in one
+                # detached causal pass matching training's a=0 dropout distribution.
+                with torch.no_grad():
+                    z_prior_in = torch.cat([z_ctx_expanded, z_traj_cur[:, :-1].detach()], dim=1)
+                    a_zero_all = torch.zeros(
+                        (K, z_prior_in.size(1), action_dim),
+                        device=device,
+                        dtype=z_prior_in.dtype,
+                    )
+                    z_pred_zero = model.predictor(z_prior_in, a_zero_all, cache=None, use_cache=False)
+                    logits_zero = model.decoder(z_pred_zero)  # (K, T_ctx + H - 1, V) fp32
+                    bridge_prior_logits = logits_zero[:, -H:-G, :]  # (K, H-G, V)
+                    bridge_prior_logp = F.log_softmax(bridge_prior_logits, dim=-1)
+                    bridge_prior_p = bridge_prior_logp.exp()
+
+                bridge_logits = logits_cur[:, -H:-G, :]  # (K, H-G, V)
+                bridge_logp = F.log_softmax(bridge_logits, dim=-1)
+                bridge_p = bridge_logp.exp()
+                # Mode-seeking H(p_a, p_0) = H(p_a) + KL(p_a || p_0) commits sharply to high-prior
+                # tokens; 0.3 * H(p_0, p_a) prevents vanishing gradients if p_a starts off-support.
+                rev_ce = -(bridge_p * bridge_prior_logp).sum(dim=-1).mean(dim=1)
+                fwd_ce = -(bridge_prior_p * bridge_logp).sum(dim=-1).mean(dim=1)
+                pen = pen + (0.7 * rev_ce + 0.3 * fwd_ce)
+            return pen
 
         # Initialize candidate actions: restart 0 starts at prior mean 0, rest small Gaussian noise
         gen = torch.Generator(device=device)
@@ -334,17 +365,7 @@ def plan_token_goal_actions(
             # Sum over action_dim so prior_weight matches training N(0, I) KL scale
             prior_pen = 0.5 * actions.square().sum(dim=-1).mean(dim=1)  # (K,)
             # Optional bridging fluency & manifold-norm regularization on intermediate steps
-            fluency_pen = torch.zeros_like(goal_ce)
-            if fluency_weight > 0.0:
-                # Keep rolled-out latents near SIGReg's unit variance (prevents rollout shrinkage)
-                z_std_pen = (z_traj.float().std(dim=-1) - 1.0).square().mean(dim=1)
-                fluency_pen = fluency_pen + z_std_pen
-                if H > G:
-                    # Encourage confident, low-entropy bridging tokens on positions [0 .. H-G-1]
-                    bridge_logits = logits[:, -H:-G, :]  # (K, H-G, V)
-                    bridge_logp = F.log_softmax(bridge_logits, dim=-1)
-                    bridge_ent = -(bridge_logp.exp() * bridge_logp).sum(dim=-1).mean(dim=1)  # (K,)
-                    fluency_pen = fluency_pen + 0.1 * bridge_ent
+            fluency_pen = _compute_fluency_pen(z_traj, logits) if fluency_weight > 0.0 else torch.zeros_like(goal_ce)
             loss = (goal_ce + prior_weight * prior_pen + fluency_weight * fluency_pen).sum()
             loss.backward()
             torch.nn.utils.clip_grad_norm_([actions], max_norm=5.0)
@@ -365,14 +386,28 @@ def plan_token_goal_actions(
                 goal_targets,
                 reduction="none",
             ).view(K, G).mean(dim=1)  # (K,)
-            best_idx = int(final_ces.argmin().item())
+            final_prior = 0.5 * actions.square().sum(dim=-1).mean(dim=1)
+            final_fluency = (
+                _compute_fluency_pen(z_traj_final, logits_final)
+                if fluency_weight > 0.0
+                else torch.zeros_like(final_ces)
+            )
+            final_total = final_ces + prior_weight * final_prior + fluency_weight * final_fluency
+            # Prefer restarts that hit the exact goal with lowest total (goal + prior + fluency) loss
+            pred_ids_all = logits_final.argmax(dim=-1)  # (K, T_dec)
+            hits = (pred_ids_all[:, -G:] == goal_ids_det).all(dim=1)  # (K,)
+            if hits.any():
+                masked_total = torch.where(hits, final_total, torch.full_like(final_total, float("inf")))
+                best_idx = int(masked_total.argmin().item())
+            else:
+                best_idx = int(final_total.argmin().item())
             final_goal_ce = float(final_ces[best_idx].item())
             if init_goal_ce is None:
                 init_goal_ce = final_goal_ce
             best_z_traj = z_traj_final[best_idx:best_idx + 1].detach()
             best_actions = actions.detach()[best_idx:best_idx + 1]
-            best_pred_ids = logits_final[best_idx].argmax(dim=-1).detach()
-            goal_hit = bool(torch.equal(best_pred_ids[-G:], goal_ids_det[0]))
+            best_pred_ids = pred_ids_all[best_idx].detach()
+            goal_hit = bool(hits[best_idx].item())
             action_norm = float(best_actions.norm(dim=-1).mean().item())
     finally:
         _restore_model_params(model, prev_req)

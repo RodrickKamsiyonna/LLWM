@@ -403,7 +403,7 @@ def run_single_test(
     print("\n" + "=" * 80)
     print(f"PROMPT : {prompt!r} ({len(prompt_ids)} tok incl. BOS)")
     print(f"GOAL   : {goal!r} ({len(goal_ids)} tok: {goal_ids})")
-    print(f"MODE   : {mode_desc} | restarts={args.plan_restarts} | steps={args.plan_steps} | lr={args.plan_lr} | beta={args.prior_weight}")
+    print(f"MODE   : {mode_desc} | restarts={args.plan_restarts} | steps={args.plan_steps} | lr={args.plan_lr} | beta={args.prior_weight} | fluency={args.fluency_weight}")
     print("-" * 80)
 
     out = run_receding_horizon_plan(
