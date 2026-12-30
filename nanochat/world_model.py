@@ -1086,7 +1086,7 @@ class LatentWorldModel(nn.Module):
         NO stop-gradient is applied to MSE targets (SIGReg prevents collapse).
         """
         cfg = self.config
-        eff_kl_weight = cfg.kl_weight if kl_weight is None else float(kl_weight)
+        eff_kl_weight = cfg.kl_weight if kl_weight is None else kl_weight
 
         if targets is not None:
             full_ids = torch.cat([token_ids, targets[:, -1:]], dim=1)

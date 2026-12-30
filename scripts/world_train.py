@@ -637,6 +637,9 @@ def main():
         total_training_time = meta_data.get("loop_state", {}).get("total_training_time", 0.0)
         last_plan_mse = meta_data.get("last_plan_mse", None)
 
+    # Reusable 0D tensor for kl_weight so torch.compile never recompiles during KL warmup
+    kl_w_tensor = torch.empty((), device=device, dtype=torch.float32)
+
     # -------------------------------------------------------------------------
     # Main Training Loop
     while True:
@@ -712,10 +715,11 @@ def main():
         synchronize()
         t0 = time.time()
         kl_w = get_kl_weight(step)
+        kl_w_tensor.fill_(kl_w)
         accum_metrics = None
 
         for _ in range(grad_accum_steps):
-            loss, m = model(x, y, kl_weight=kl_w, sample_action=True)
+            loss, m = model(x, y, kl_weight=kl_w_tensor, sample_action=True)
             if accum_metrics is None:
                 accum_metrics = {k: v.clone() for k, v in m.items()}
             else:
