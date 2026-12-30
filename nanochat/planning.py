@@ -258,6 +258,7 @@ def plan_token_goal_actions(
     plan_lr: float = 0.05,
     prior_weight: float = 5e-3,
     fluency_weight: float = 0.15,
+    goal_ce_margin: float = 0.20,
     faithfulness_weight: float = 0.5,
     zero_goal_actions: bool = False,
     seed: int = 42,
@@ -318,23 +319,91 @@ def plan_token_goal_actions(
             goal_targets = goal_ids_det.expand(K, -1).reshape(K * G)
 
         T_ctx = z_ctx_det.size(1)
+        n_bridge = H - G
+        use_zero_goal = bool(zero_goal_actions and n_bridge > 0)
+        B_len = n_bridge if use_zero_goal else H
+        goal_zero_actions = (
+            torch.zeros((K, G, action_dim), device=device, dtype=COMPUTE_DTYPE)
+            if n_bridge > 0
+            else None
+        )
+        goal_ids_exp = goal_ids_det.expand(K, -1)
 
-        def _compute_reg_pen(z_traj_cur: torch.Tensor, logits_cur: torch.Tensor) -> torch.Tensor:
+        def _predict_zero_goal(
+            z_bridge: torch.Tensor,
+            bridge_cache: Optional[RolloutCache],
+            bridge_ids: Optional[torch.Tensor] = None,
+        ) -> torch.Tensor:
+            """Predict the final G goal latents under a_goal = 0 (differentiable into z_bridge)."""
+            if G == 1:
+                return model.predictor(z_bridge[:, -1:], goal_zero_actions, cache=bridge_cache, use_cache=False)
+            if prompt_ids_expanded is not None:
+                with torch.no_grad():
+                    if bridge_ids is None:
+                        z_b_dec = (
+                            torch.cat([z_pred_ctx_expanded, z_bridge.detach()], dim=1)
+                            if z_pred_ctx_expanded is not None
+                            else z_bridge.detach()
+                        )
+                        bridge_ids = model.decode(z_b_dec)[:, -n_bridge:, :].argmax(dim=-1)
+                    tf_ids = torch.cat([prompt_ids_expanded, bridge_ids, goal_ids_exp[:, :-1]], dim=1)
+                    z_goal_in = model.encode(tf_ids)[:, -(G - 1):, :]
+                z_goal_chunk = torch.cat([z_bridge[:, -1:], z_goal_in], dim=1)
+                return model.predictor(z_goal_chunk, goal_zero_actions, cache=bridge_cache, use_cache=False)
+            return rollout_world_model(model, z_bridge[:, -1:], goal_zero_actions, cache=bridge_cache)
+
+        def _forward_rollout(
+            act_param: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, Optional[RolloutCache]]:
+            """Roll out candidate actions and decode logits; returns (z_traj, logits, bridge_cache)."""
+            if n_bridge <= 0:
+                z_traj_cur = rollout_world_model(model, z_last_expanded, act_param, cache=cache_expanded)
+                z_for_dec_cur = (
+                    torch.cat([z_pred_ctx_expanded, z_traj_cur], dim=1)
+                    if z_pred_ctx_expanded is not None
+                    else z_traj_cur
+                )
+                return z_traj_cur, model.decode(z_for_dec_cur), None
+
+            z_bridge, bridge_cache = rollout_world_model(
+                model, z_last_expanded, act_param[:, :n_bridge], cache=cache_expanded, return_cache=True
+            )
+            if use_zero_goal:
+                z_goal_pred = _predict_zero_goal(z_bridge, bridge_cache)
+            else:
+                z_goal_pred = rollout_world_model(model, z_bridge[:, -1:], act_param[:, n_bridge:], cache=bridge_cache)
+
+            z_traj_cur = torch.cat([z_bridge, z_goal_pred], dim=1)
+            z_for_dec_cur = (
+                torch.cat([z_pred_ctx_expanded, z_traj_cur], dim=1)
+                if z_pred_ctx_expanded is not None
+                else z_traj_cur
+            )
+            return z_traj_cur, model.decode(z_for_dec_cur), bridge_cache
+
+        def _compute_reg_pen(
+            z_traj_cur: torch.Tensor,
+            logits_cur: torch.Tensor,
+            bridge_cache: Optional[RolloutCache],
+        ) -> torch.Tensor:
             """
-            Compute clean CFG self-prior fluency + re-encoding faithfulness regularization:
-              - fluency_weight * H(p_a, p_0): expected negative log-prior under the world model's
-                own re-encoded a=0 LM distribution p_0(. | x_<=h) [= H(p_a) + KL(p_a || p_0)].
-              - faithfulness_weight * MSE(z_bridge, sg(Encoder(decode(z_bridge)))): snaps rolled-out
-                latents onto Encoder's SIGReg manifold and closes the decoder null-space.
+            Unified CFG self-prior (covering BOTH bridge fluency AND true un-hinged a=0 goal CE)
+            plus re-encoding faithfulness MSE(z_bridge, sg(Encoder(decode(z_bridge)))):
+              - Bridge positions [0 .. H-G-1]: H(p_a, sg(p_0)) keeps bridging words fluent English.
+              - Goal positions [H-G .. H-1] (when a_goal != 0): true un-hinged CE_0(goal | z_bridge)
+                backpropagates through Predictor(., a=0) straight into z_bridge so bridging words
+                causally maximize true a=0 goal probability!
+              - Faithfulness: MSE(z_bridge, sg(z_enc_bridge)) closes the decoder null-space.
             """
             total_reg = torch.zeros((K,), device=device, dtype=torch.float32)
-            if H <= G:
+            if n_bridge <= 0:
                 return total_reg
 
             need_enc = (prompt_ids_expanded is not None) and (
                 fluency_weight > 0.0 or faithfulness_weight > 0.0
             )
             z_prior_in = None
+            traj_ids = None
             if need_enc:
                 with torch.no_grad():
                     traj_ids = logits_cur[:, -H:-1, :].argmax(dim=-1)  # (K, H - 1)
@@ -342,6 +411,7 @@ def plan_token_goal_actions(
                     z_prior_in = model.encode(prior_ids)
 
             if fluency_weight > 0.0:
+                # 1) CFG bridge fluency H(p_a, sg(p_0)) on bridging tokens [0 .. n_bridge - 1]
                 with torch.no_grad():
                     z_p = (
                         z_prior_in
@@ -355,72 +425,38 @@ def plan_token_goal_actions(
                     )
                     z_pred_zero = model.predictor(z_p, a_zero_all, cache=None, use_cache=False)
                     logits_zero = model.decoder(z_pred_zero)  # (K, T_ctx + H - 1, V) fp32
-                    bridge_prior_logp = F.log_softmax(logits_zero[:, -H:-G, :], dim=-1)  # (K, H-G, V)
+                    bridge_prior_logp = F.log_softmax(logits_zero[:, -H:-G, :], dim=-1)  # (K, n_bridge, V)
 
-                bridge_p = F.softmax(logits_cur[:, -H:-G, :], dim=-1)  # (K, H-G, V)
-                fluency_ce = -(bridge_p * bridge_prior_logp).sum(dim=-1).mean(dim=1)  # H(p_a, p_0)
+                bridge_p = F.softmax(logits_cur[:, -H:-G, :], dim=-1)  # (K, n_bridge, V)
+                fluency_ce = -(bridge_p * bridge_prior_logp).sum(dim=-1).mean(dim=1)  # (K,)
+
+                # 2) CFG true goal prior: differentiable un-hinged CE_0(goal | prompt, z_bridge)
+                #    (already the main loss when use_zero_goal=True, so only add when a_goal is free)
+                if not use_zero_goal and bridge_cache is not None:
+                    z_bridge_cur = z_traj_cur[:, :n_bridge]
+                    bridge_ids_cur = None if traj_ids is None else traj_ids[:, :n_bridge]
+                    z_goal_zero = _predict_zero_goal(z_bridge_cur, bridge_cache, bridge_ids=bridge_ids_cur)
+                    z_dec_zero = (
+                        torch.cat([z_pred_ctx_expanded, z_bridge_cur, z_goal_zero], dim=1)
+                        if z_pred_ctx_expanded is not None
+                        else torch.cat([z_bridge_cur, z_goal_zero], dim=1)
+                    )
+                    goal_zero_logits = model.decode(z_dec_zero)[:, -G:, :]
+                    true_goal_ce_0 = F.cross_entropy(
+                        goal_zero_logits.reshape(K * G, -1),
+                        goal_targets,
+                        reduction="none",
+                    ).view(K, G).mean(dim=1)
+                    fluency_ce = fluency_ce + true_goal_ce_0
+
                 total_reg = total_reg + fluency_weight * fluency_ce
 
             if faithfulness_weight > 0.0 and z_prior_in is not None:
-                n_bridge = H - G
                 z_enc_bridge = z_prior_in[:, T_ctx:T_ctx + n_bridge].detach().float()
                 faith_mse = (z_traj_cur[:, :n_bridge].float() - z_enc_bridge).square().mean(dim=(1, 2))
                 total_reg = total_reg + faithfulness_weight * faith_mse
 
             return total_reg
-
-        use_zero_goal = bool(zero_goal_actions and H > G)
-        B_len = (H - G) if use_zero_goal else H
-        goal_zero_actions = (
-            torch.zeros((K, G, action_dim), device=device, dtype=COMPUTE_DTYPE)
-            if use_zero_goal
-            else None
-        )
-        goal_ids_exp = goal_ids_det.expand(K, -1)
-
-        def _forward_rollout(act_param: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            """Roll out candidate actions and decode logits; supports zero_goal_actions causal bridge mode."""
-            if not use_zero_goal:
-                z_traj_cur = rollout_world_model(model, z_last_expanded, act_param, cache=cache_expanded)
-                z_for_dec_cur = (
-                    torch.cat([z_pred_ctx_expanded, z_traj_cur], dim=1)
-                    if z_pred_ctx_expanded is not None
-                    else z_traj_cur
-                )
-                return z_traj_cur, model.decode(z_for_dec_cur)
-
-            # Causal bridge planning: optimize ONLY bridging actions a_{0..H-G-1},
-            # then evaluate the final G goal steps with a_goal = 0 (un-cheat-able goal likelihood!).
-            z_bridge, bridge_cache = rollout_world_model(
-                model, z_last_expanded, act_param, cache=cache_expanded, return_cache=True
-            )
-            if G == 1:
-                z_goal_chunk = z_bridge[:, -1:]
-                z_goal_pred = model.predictor(z_goal_chunk, goal_zero_actions, cache=bridge_cache, use_cache=False)
-            elif prompt_ids_expanded is not None:
-                # Teacher-force goal prefix latents via Encoder (no open-loop a=0 drift for G>1);
-                # gradients flow from ALL G goal logits back through Predictor's KV cache into z_bridge!
-                with torch.no_grad():
-                    z_b_dec = (
-                        torch.cat([z_pred_ctx_expanded, z_bridge.detach()], dim=1)
-                        if z_pred_ctx_expanded is not None
-                        else z_bridge.detach()
-                    )
-                    bridge_ids = model.decode(z_b_dec)[:, -B_len:, :].argmax(dim=-1)
-                    tf_ids = torch.cat([prompt_ids_expanded, bridge_ids, goal_ids_exp[:, :-1]], dim=1)
-                    z_goal_in = model.encode(tf_ids)[:, -(G - 1):, :]
-                z_goal_chunk = torch.cat([z_bridge[:, -1:], z_goal_in], dim=1)
-                z_goal_pred = model.predictor(z_goal_chunk, goal_zero_actions, cache=bridge_cache, use_cache=False)
-            else:
-                z_goal_pred = rollout_world_model(model, z_bridge[:, -1:], goal_zero_actions, cache=bridge_cache)
-
-            z_traj_cur = torch.cat([z_bridge, z_goal_pred], dim=1)
-            z_for_dec_cur = (
-                torch.cat([z_pred_ctx_expanded, z_traj_cur], dim=1)
-                if z_pred_ctx_expanded is not None
-                else z_traj_cur
-            )
-            return z_traj_cur, model.decode(z_for_dec_cur)
 
         # Initialize candidate actions: restart 0 starts at prior mean 0, rest small Gaussian noise
         gen = torch.Generator(device=device)
@@ -435,40 +471,58 @@ def plan_token_goal_actions(
         init_goal_ce = None
         for step_idx in range(plan_steps):
             opt.zero_grad(set_to_none=True)
-            z_traj, logits = _forward_rollout(actions)  # (K, H, D_z), (K, T_dec, V) fp32
+            z_traj, logits, bridge_cache = _forward_rollout(actions)  # (K, H, D_z), (K, T_dec, V) fp32
             goal_logits = logits[:, -G:, :]  # (K, G, V)
-            goal_ce = F.cross_entropy(
+            goal_ce_per_tok = F.cross_entropy(
                 goal_logits.reshape(K * G, -1),
                 goal_targets,
                 reduction="none",
-            ).view(K, G).mean(dim=1)  # (K,)
+            ).view(K, G)  # (K, G)
+            goal_ce = goal_ce_per_tok.mean(dim=1)  # (K,)
             if step_idx == 0:
                 init_goal_ce = float(goal_ce.min().item())
+            # When a_goal=0, goal_ce IS the true a=0 goal CE -> always optimize un-hinged!
+            # When a_goal!=0, optional per-token hinge stops a_goal over-crushing while true
+            # un-hinged CE_0(goal | z_bridge) in CFG self-prior optimizes the true goal!
+            goal_loss = (
+                F.relu(goal_ce_per_tok - goal_ce_margin).mean(dim=1)
+                if (not use_zero_goal and goal_ce_margin > 0.0)
+                else goal_ce
+            )
             # Sum over action_dim so prior_weight matches training N(0, I) KL scale
             prior_pen = 0.5 * actions.square().sum(dim=-1).mean(dim=1)  # (K,)
-            # Clean CFG self-prior fluency & re-encoding faithfulness regularization
-            reg_pen = _compute_reg_pen(z_traj, logits) if (fluency_weight > 0.0 or faithfulness_weight > 0.0) else torch.zeros_like(goal_ce)
-            loss = (goal_ce + prior_weight * prior_pen + reg_pen).sum()
+            reg_pen = (
+                _compute_reg_pen(z_traj, logits, bridge_cache)
+                if (fluency_weight > 0.0 or faithfulness_weight > 0.0)
+                else torch.zeros_like(goal_ce)
+            )
+            loss = (goal_loss + prior_weight * prior_pen + reg_pen).sum()
             loss.backward()
             torch.nn.utils.clip_grad_norm_([actions], max_norm=5.0)
             opt.step()
             scheduler.step()
 
         with torch.no_grad():
-            z_traj_final, logits_final = _forward_rollout(actions)
+            z_traj_final, logits_final, bridge_cache_final = _forward_rollout(actions)
             goal_logits_final = logits_final[:, -G:, :]
-            final_ces = F.cross_entropy(
+            final_ces_per_tok = F.cross_entropy(
                 goal_logits_final.reshape(K * G, -1),
                 goal_targets,
                 reduction="none",
-            ).view(K, G).mean(dim=1)  # (K,)
+            ).view(K, G)  # (K, G)
+            final_ces = final_ces_per_tok.mean(dim=1)  # (K,)
+            final_goal_loss = (
+                F.relu(final_ces_per_tok - goal_ce_margin).mean(dim=1)
+                if (not use_zero_goal and goal_ce_margin > 0.0)
+                else final_ces
+            )
             final_prior = 0.5 * actions.square().sum(dim=-1).mean(dim=1)
             final_reg = (
-                _compute_reg_pen(z_traj_final, logits_final)
+                _compute_reg_pen(z_traj_final, logits_final, bridge_cache_final)
                 if (fluency_weight > 0.0 or faithfulness_weight > 0.0)
                 else torch.zeros_like(final_ces)
             )
-            final_total = final_ces + prior_weight * final_prior + final_reg
+            final_total = final_goal_loss + prior_weight * final_prior + final_reg
             # Prefer restarts that hit the exact goal with lowest total (goal + prior + fluency) loss
             pred_ids_all = logits_final.argmax(dim=-1)  # (K, T_dec)
             hits = (pred_ids_all[:, -G:] == goal_ids_det).all(dim=1)  # (K,)
@@ -520,6 +574,7 @@ def plan_text_prompt_to_goal(
     plan_lr: float = 0.05,
     prior_weight: float = 5e-3,
     fluency_weight: float = 0.15,
+    goal_ce_margin: float = 0.20,
     faithfulness_weight: float = 0.5,
     zero_goal_actions: bool = False,
     seed: int = 42,
@@ -554,6 +609,7 @@ def plan_text_prompt_to_goal(
         plan_lr=plan_lr,
         prior_weight=prior_weight,
         fluency_weight=fluency_weight,
+        goal_ce_margin=goal_ce_margin,
         faithfulness_weight=faithfulness_weight,
         zero_goal_actions=zero_goal_actions,
         seed=seed,
