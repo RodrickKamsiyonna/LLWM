@@ -329,6 +329,7 @@ def run_receding_horizon_plan(
     step_logs: list[RecedingStepLog] = []
     goal_reached = False
     H_cur = H_init
+    warm_actions: Optional[torch.Tensor] = None
     t_total0 = time.perf_counter()
 
     for r in range(max_rounds):
@@ -358,6 +359,7 @@ def run_receding_horizon_plan(
             plan_lr=plan_lr,
             prior_weight=prior_weight,
             seed=seed + r * 997,
+            init_actions=warm_actions,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -430,6 +432,10 @@ def run_receding_horizon_plan(
 
         if is_last_round:
             break
+
+        # Shifted-action MPC warm-start for next round (preserves locked landing trajectory)
+        rem_actions = plan["best_actions"][0, len(step_committed):]
+        warm_actions = rem_actions.detach() if rem_actions.size(0) > 0 else None
 
         if shrinking_active:
             H_cur = max(G, H_cur - len(step_committed))

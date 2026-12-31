@@ -153,6 +153,7 @@ def plan_latent_actions(
     plan_lr: float = 0.05,
     prior_weight: float = 5e-3,
     seed: int = 42,
+    init_actions: Optional[torch.Tensor] = None,
 ) -> dict:
     """
     Gradient-based latent action planning with parallel restarts.
@@ -196,11 +197,23 @@ def plan_latent_actions(
             z_last_expanded = z_ctx_det[:, -1:, :].expand(K, -1, -1).contiguous()
             z_goal_expanded = z_goal_det.expand(K, -1, -1)
 
-        # Initialize candidate actions: restart 0 starts at prior mean 0, rest small Gaussian noise
+        # Initialize candidate actions: warm-start restart 0 from shifted MPC actions if provided,
+        # otherwise prior mean 0; remaining restarts keep cold/perturbed exploration.
         gen = torch.Generator(device=device)
         gen.manual_seed(seed)
         init_a = torch.randn((K, H, action_dim), generator=gen, device=device, dtype=torch.float32) * 0.25
         init_a[0].zero_()
+        if init_actions is not None:
+            wa = init_actions.detach().to(device=device, dtype=torch.float32)
+            if wa.ndim == 3:
+                wa = wa[0]
+            m = min(H, wa.size(0))
+            if m > 0:
+                init_a[0, :m] = wa[:m]
+                if K >= 3:
+                    init_a[1] = init_a[0] + torch.randn(
+                        (H, action_dim), generator=gen, device=device, dtype=torch.float32
+                    ) * 0.15
         actions = nn.Parameter(init_a)
 
         opt = torch.optim.Adam([actions], lr=plan_lr)
@@ -258,6 +271,7 @@ def plan_token_goal_actions(
     plan_lr: float = 0.05,
     prior_weight: float = 0.05,
     seed: int = 42,
+    init_actions: Optional[torch.Tensor] = None,
 ) -> dict:
     """
     Gradient-based latent action planning toward discrete goal token(s) via
@@ -307,11 +321,23 @@ def plan_token_goal_actions(
             z_last_expanded = z_ctx_det[:, -1:, :].expand(K, -1, -1).contiguous()
             goal_targets = goal_ids_det.expand(K, -1).reshape(K * G)
 
-        # Initialize candidate actions: restart 0 starts at prior mean 0, rest small Gaussian noise
+        # Initialize candidate actions: warm-start restart 0 from shifted MPC actions if provided,
+        # otherwise prior mean 0; remaining restarts keep cold/perturbed exploration.
         gen = torch.Generator(device=device)
         gen.manual_seed(seed)
         init_a = torch.randn((K, H, action_dim), generator=gen, device=device, dtype=torch.float32) * 0.25
         init_a[0].zero_()
+        if init_actions is not None:
+            wa = init_actions.detach().to(device=device, dtype=torch.float32)
+            if wa.ndim == 3:
+                wa = wa[0]
+            m = min(H, wa.size(0))
+            if m > 0:
+                init_a[0, :m] = wa[:m]
+                if K >= 3:
+                    init_a[1] = init_a[0] + torch.randn(
+                        (H, action_dim), generator=gen, device=device, dtype=torch.float32
+                    ) * 0.15
         actions = nn.Parameter(init_a)
 
         opt = torch.optim.Adam([actions], lr=plan_lr)
