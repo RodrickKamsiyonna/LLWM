@@ -197,12 +197,13 @@ def plan_latent_actions(
             z_last_expanded = z_ctx_det[:, -1:, :].expand(K, -1, -1).contiguous()
             z_goal_expanded = z_goal_det.expand(K, -1, -1)
 
-        # Initialize candidate actions: warm-start restart 0 from shifted MPC actions if provided,
-        # otherwise prior mean 0; remaining restarts keep cold/perturbed exploration.
+        # Initialize candidate actions: on warm-restart (init_actions provided), never
+        # initialize at a=0 (keeps all restarts actively planning/exploring rather than
+        # collapsing back to the unsteered a=0 basin); on cold start, restart 0 uses a=0
+        # while remaining restarts explore randomly.
         gen = torch.Generator(device=device)
         gen.manual_seed(seed)
-        init_a = torch.randn((K, H, action_dim), generator=gen, device=device, dtype=torch.float32) * 0.25
-        init_a[0].zero_()
+        init_a = torch.randn((K, H, action_dim), generator=gen, device=device, dtype=torch.float32) * 0.35
         if init_actions is not None:
             wa = init_actions.detach().to(device=device, dtype=torch.float32)
             if wa.ndim == 3:
@@ -210,10 +211,12 @@ def plan_latent_actions(
             m = min(H, wa.size(0))
             if m > 0:
                 init_a[0, :m] = wa[:m]
-                if K >= 3:
+                if K >= 2:
                     init_a[1] = init_a[0] + torch.randn(
                         (H, action_dim), generator=gen, device=device, dtype=torch.float32
-                    ) * 0.15
+                    ) * 0.20
+        else:
+            init_a[0].zero_()
         actions = nn.Parameter(init_a)
 
         opt = torch.optim.Adam([actions], lr=plan_lr)
@@ -321,12 +324,13 @@ def plan_token_goal_actions(
             z_last_expanded = z_ctx_det[:, -1:, :].expand(K, -1, -1).contiguous()
             goal_targets = goal_ids_det.expand(K, -1).reshape(K * G)
 
-        # Initialize candidate actions: warm-start restart 0 from shifted MPC actions if provided,
-        # otherwise prior mean 0; remaining restarts keep cold/perturbed exploration.
+        # Initialize candidate actions: on warm-restart (init_actions provided), never
+        # initialize at a=0 (keeps all restarts actively planning/exploring rather than
+        # collapsing back to the unsteered a=0 basin); on cold start, restart 0 uses a=0
+        # while remaining restarts explore randomly.
         gen = torch.Generator(device=device)
         gen.manual_seed(seed)
-        init_a = torch.randn((K, H, action_dim), generator=gen, device=device, dtype=torch.float32) * 0.25
-        init_a[0].zero_()
+        init_a = torch.randn((K, H, action_dim), generator=gen, device=device, dtype=torch.float32) * 0.35
         if init_actions is not None:
             wa = init_actions.detach().to(device=device, dtype=torch.float32)
             if wa.ndim == 3:
@@ -334,10 +338,12 @@ def plan_token_goal_actions(
             m = min(H, wa.size(0))
             if m > 0:
                 init_a[0, :m] = wa[:m]
-                if K >= 3:
+                if K >= 2:
                     init_a[1] = init_a[0] + torch.randn(
                         (H, action_dim), generator=gen, device=device, dtype=torch.float32
-                    ) * 0.15
+                    ) * 0.20
+        else:
+            init_a[0].zero_()
         actions = nn.Parameter(init_a)
 
         opt = torch.optim.Adam([actions], lr=plan_lr)

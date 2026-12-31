@@ -438,15 +438,30 @@ def run_receding_horizon_plan(
         if is_last_round:
             break
 
-        # Shifted-action MPC warm-start only when shrinking (H_next = H_cur - C), where
-        # best_actions[0, C:] stays step-aligned with the final G goal positions. During
-        # CRUISE/HOLD (H_next == H_cur), shifting would misalign goal actions C steps early.
+        # Build aligned shifted-action warm-start for the next round (never falling back to a=0):
+        # - When shrinking (H_next = H_cur - n_c): shift all remaining actions forward.
+        # - When cruising/holding (H_next == H_cur): shift remaining bridge actions forward,
+        #   keep the final G goal actions pinned at [H_cur - G : H_cur], and fill the n_c
+        #   newly opened middle bridge slots with Gaussian exploration noise (not zero).
+        n_c = len(step_committed)
+        ba = plan["best_actions"][0].detach()  # (h_plan, D_a)
         if shrink_this_round:
-            rem_actions = plan["best_actions"][0, len(step_committed):]
-            warm_actions = rem_actions.detach() if rem_actions.size(0) > 0 else None
-            H_cur = max(G, H_cur - len(step_committed))
+            rem_actions = ba[n_c:]
+            warm_actions = rem_actions if rem_actions.size(0) > 0 else None
+            H_cur = max(G, H_cur - n_c)
         else:
-            warm_actions = None
+            bridge_len = h_plan - G
+            if bridge_len > 0:
+                ws_gen = torch.Generator(device=ba.device)
+                ws_gen.manual_seed(seed + r * 997 + 13)
+                wa = torch.randn(ba.shape, generator=ws_gen, device=ba.device, dtype=ba.dtype) * 0.35
+                b_rem = max(0, bridge_len - n_c)
+                if b_rem > 0:
+                    wa[:b_rem] = ba[n_c:bridge_len]
+                wa[bridge_len:] = ba[bridge_len:]
+                warm_actions = wa
+            else:
+                warm_actions = ba
 
     total_ms = (time.perf_counter() - t_total0) * 1000.0
     committed_text = tokenizer.decode(strip_bos(committed_ids))
