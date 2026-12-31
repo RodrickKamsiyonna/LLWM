@@ -438,12 +438,15 @@ def run_receding_horizon_plan(
         if is_last_round:
             break
 
-        # Shifted-action MPC warm-start for next round (preserves locked landing trajectory)
-        rem_actions = plan["best_actions"][0, len(step_committed):]
-        warm_actions = rem_actions.detach() if rem_actions.size(0) > 0 else None
-
+        # Shifted-action MPC warm-start only when shrinking (H_next = H_cur - C), where
+        # best_actions[0, C:] stays step-aligned with the final G goal positions. During
+        # CRUISE/HOLD (H_next == H_cur), shifting would misalign goal actions C steps early.
         if shrink_this_round:
+            rem_actions = plan["best_actions"][0, len(step_committed):]
+            warm_actions = rem_actions.detach() if rem_actions.size(0) > 0 else None
             H_cur = max(G, H_cur - len(step_committed))
+        else:
+            warm_actions = None
 
     total_ms = (time.perf_counter() - t_total0) * 1000.0
     committed_text = tokenizer.decode(strip_bos(committed_ids))
