@@ -334,7 +334,7 @@ def run_receding_horizon_plan(
 
     for r in range(max_rounds):
         is_last_round = (r == max_rounds - 1)
-        if shrinking_active and H_cur <= max(C, G):
+        if shrinking_active and H_cur < G + C:
             is_last_round = True
 
         h_plan = max(H_cur, G)
@@ -370,7 +370,7 @@ def run_receding_horizon_plan(
             if plan["final_goal_ce"] <= shrink_ce_threshold or plan["goal_hit"]:
                 shrinking_active = True
                 just_triggered = True
-                if H_cur <= max(C, G):
+                if H_cur < G + C:
                     is_last_round = True
 
         z_pred_ctx = plan["z_pred_ctx"]
