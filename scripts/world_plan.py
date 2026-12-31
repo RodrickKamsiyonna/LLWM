@@ -334,7 +334,7 @@ def run_receding_horizon_plan(
 
     for r in range(max_rounds):
         is_last_round = (r == max_rounds - 1)
-        if shrinking_active and H_cur < G + C:
+        if (shrinking_active or adaptive_shrink) and H_cur < G + C:
             is_last_round = True
 
         h_plan = max(H_cur, G)
@@ -363,15 +363,13 @@ def run_receding_horizon_plan(
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-        # Adaptive cruise-then-land trigger: stay at fixed lookahead H until goal CE drops
-        # below shrink_ce_threshold (or hits), then switch to shrinking-horizon landing.
-        just_triggered = False
-        if adaptive_shrink and not shrinking_active:
-            if plan["final_goal_ce"] <= shrink_ce_threshold or plan["goal_hit"]:
-                shrinking_active = True
-                just_triggered = True
-                if H_cur < G + C:
-                    is_last_round = True
+        # Non-latching cruise-then-land: shrink H only on rounds where goal CE stays
+        # <= shrink_ce_threshold (or hits). If re-encoding pushes CE back above the
+        # threshold mid-descent, HOLD current H so the planner retains bridge runway.
+        if adaptive_shrink:
+            shrink_this_round = (plan["final_goal_ce"] <= shrink_ce_threshold) or plan["goal_hit"]
+        else:
+            shrink_this_round = shrinking_active
 
         z_pred_ctx = plan["z_pred_ctx"]
         n_ctx_dec = z_pred_ctx.size(1) if z_pred_ctx is not None else 0
@@ -416,7 +414,14 @@ def run_receding_horizon_plan(
         if verbose:
             phase_tag = ""
             if adaptive_shrink:
-                phase_tag = " | LANDING*" if just_triggered else (" | LANDING" if shrinking_active else " | CRUISE")
+                if is_last_round and H_cur < G + C:
+                    phase_tag = " | TOUCHDOWN"
+                elif shrink_this_round:
+                    phase_tag = " | LANDING"
+                elif H_cur < H_init:
+                    phase_tag = " | HOLD"
+                else:
+                    phase_tag = " | CRUISE"
             print(
                 f"  [Round {log.round_idx:02d} | H={log.horizon_used:2d}{phase_tag} | {log.elapsed_ms:6.1f}ms] "
                 f"CE: {log.init_goal_ce:.3f} -> {log.final_goal_ce:.3f} ({log.ce_reduction_pct:+.1f}%) | "
@@ -437,7 +442,7 @@ def run_receding_horizon_plan(
         rem_actions = plan["best_actions"][0, len(step_committed):]
         warm_actions = rem_actions.detach() if rem_actions.size(0) > 0 else None
 
-        if shrinking_active:
+        if shrink_this_round:
             H_cur = max(G, H_cur - len(step_committed))
 
     total_ms = (time.perf_counter() - t_total0) * 1000.0
