@@ -280,6 +280,9 @@ def run_receding_horizon_plan(
     plan_lr: float = 0.05,
     prior_weight: float = 0.05,
     seed: int = 42,
+    rerank_a0: bool = False,
+    rerank_bridge_weight: float = 1.0,
+    rerank_goal_weight: float = 1.0,
     verbose: bool = True,
 ) -> RecedingPlanOutput:
     """
@@ -362,6 +365,10 @@ def run_receding_horizon_plan(
             prior_weight=prior_weight,
             seed=seed + r * 997,
             init_actions=warm_actions,
+            prompt_ids=ctx_t,
+            rerank_a0=rerank_a0,
+            rerank_bridge_weight=rerank_bridge_weight,
+            rerank_goal_weight=rerank_goal_weight,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -436,10 +443,13 @@ def run_receding_horizon_plan(
                     phase_tag = " | CRUISE"
             elif accept_on_hit or accept_ce_threshold > 0.0:
                 phase_tag = " | FINAL" if is_last_round else " | CRUISE"
+            a0_str = ""
+            if plan.get("a0_bridge_ce") is not None and plan.get("a0_goal_ce") is not None:
+                a0_str = f" | a0(br={plan['a0_bridge_ce']:.2f}, gl={plan['a0_goal_ce']:.2f})"
             print(
                 f"  [Round {log.round_idx:02d} | H={log.horizon_used:2d}{phase_tag} | {log.elapsed_ms:6.1f}ms] "
                 f"CE: {log.init_goal_ce:.3f} -> {log.final_goal_ce:.3f} ({log.ce_reduction_pct:+.1f}%) | "
-                f"plan_hit={log.goal_hit_in_plan} | ||a||={log.action_norm:.2f}"
+                f"plan_hit={log.goal_hit_in_plan} | ||a||={log.action_norm:.2f}{a0_str}"
             )
             print(f"    planned ({len(planned_ids)} tok) : {planned_tail_text!r}")
             print(f"    commit  ({len(step_committed)} tok) : {step_committed_text!r}")
@@ -530,12 +540,16 @@ def run_single_test(
             )
         )
     )
+    rerank_a0 = getattr(args, "rerank_a0", False)
+    rerank_bw = getattr(args, "rerank_bridge_weight", 1.0)
+    rerank_gw = getattr(args, "rerank_goal_weight", 1.0)
+    rerank_tag = f" | rerank_a0(bw={rerank_bw}, gw={rerank_gw})" if rerank_a0 else ""
     print("\n" + "=" * 80)
     print(f"PROMPT : {prompt!r} ({len(prompt_ids)} tok incl. BOS)")
     print(f"GOAL   : {goal!r} ({len(goal_ids)} tok: {goal_ids})")
     print(
         f"MODE   : {mode_desc} | restarts={args.plan_restarts} | steps={args.plan_steps} "
-        f"| lr={args.plan_lr} | beta={args.prior_weight}"
+        f"| lr={args.plan_lr} | beta={args.prior_weight}{rerank_tag}"
     )
     print("-" * 80)
 
@@ -558,6 +572,9 @@ def run_single_test(
         plan_lr=args.plan_lr,
         prior_weight=args.prior_weight,
         seed=args.seed,
+        rerank_a0=rerank_a0,
+        rerank_bridge_weight=rerank_bw,
+        rerank_goal_weight=rerank_gw,
         verbose=True,
     )
 
@@ -655,6 +672,9 @@ def main():
     parser.add_argument("--plan-steps", type=int, default=80, help="Adam optimization steps per planning round (default: 80)")
     parser.add_argument("--plan-lr", type=float, default=0.05, help="Adam learning rate for action optimization (default: 0.05)")
     parser.add_argument("--prior-weight", type=float, default=0.05, help="Gaussian prior penalty beta on actions (default: 0.05)")
+    parser.add_argument("--rerank-a0", action="store_true", help="rerank K pure-2-term restarts via batched re-encoded a=0 (bridge_CE + goal_CE) fluency+causal score")
+    parser.add_argument("--rerank-bridge-weight", type=float, default=1.0, help="bridge_CE weight in --rerank-a0 candidate selection (default: 1.0)")
+    parser.add_argument("--rerank-goal-weight", type=float, default=1.0, help="true a=0 goal_CE weight in --rerank-a0 candidate selection (default: 1.0)")
     parser.add_argument("--seed", type=int, default=42, help="random seed")
 
     # Baseline comparisons

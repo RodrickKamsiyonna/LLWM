@@ -275,6 +275,10 @@ def plan_token_goal_actions(
     prior_weight: float = 0.05,
     seed: int = 42,
     init_actions: Optional[torch.Tensor] = None,
+    prompt_ids: Optional[torch.Tensor] = None,
+    rerank_a0: bool = False,
+    rerank_bridge_weight: float = 1.0,
+    rerank_goal_weight: float = 1.0,
 ) -> dict:
     """
     Gradient-based latent action planning toward discrete goal token(s) via
@@ -391,14 +395,54 @@ def plan_token_goal_actions(
             ).view(K, G).mean(dim=1)  # (K,)
             final_prior = 0.5 * actions.square().sum(dim=-1).mean(dim=1)
             final_total = final_ces + prior_weight * final_prior
-            # Prefer restarts that hit the exact goal with lowest (goal CE + prior) loss
+            # Prefer restarts that hit the exact goal with lowest score.
+            # When rerank_a0=True (with prompt_ids provided), score each of the K
+            # pure-2-term optimized candidates via one batched re-encoded a=0 pass
+            # (zero extra gradient terms — selects the most fluent/causal candidate).
             pred_ids_all = logits_final.argmax(dim=-1)  # (K, T_dec)
             hits = (pred_ids_all[:, -G:] == goal_ids_det).all(dim=1)  # (K,)
-            if hits.any():
-                masked_total = torch.where(hits, final_total, torch.full_like(final_total, float("inf")))
-                best_idx = int(masked_total.argmin().item())
+            a0_bridge_ce_val: Optional[float] = None
+            a0_goal_ce_val: Optional[float] = None
+            if rerank_a0 and prompt_ids is not None:
+                p_t = prompt_ids.detach().to(device=device, dtype=torch.long)
+                if p_t.ndim == 1:
+                    p_t = p_t.unsqueeze(0)
+                n_ctx_dec = z_pred_ctx_det.size(1) if z_pred_ctx_det is not None else 0
+                tail_ids_all = pred_ids_all[:, n_ctx_dec:]  # (K, H)
+                b_len = H - G
+                p_rep = p_t.expand(K, -1)
+                g_rep = goal_ids_det.expand(K, -1)
+                if b_len > 0:
+                    full_k = torch.cat([p_rep, tail_ids_all[:, :b_len], g_rep], dim=1)
+                else:
+                    full_k = torch.cat([p_rep, g_rep], dim=1)
+                x_k = full_k[:, :-1]
+                y_k = full_k[:, 1:]
+                z_k = model.encode(x_k)
+                a0_k = torch.zeros((K, z_k.size(1), action_dim), device=device, dtype=z_k.dtype)
+                logits_k = model.decode(model.predictor(z_k, a0_k))
+                ce_k = F.cross_entropy(
+                    logits_k.reshape(-1, logits_k.size(-1)).float(),
+                    y_k.reshape(-1),
+                    reduction="none",
+                ).view(K, -1)
+                n_p = p_t.size(1) - 1
+                br_ces = ce_k[:, n_p:n_p + b_len].mean(dim=1) if b_len > 0 else torch.zeros(K, device=device)
+                gl_ces = ce_k[:, n_p + b_len:n_p + b_len + G].mean(dim=1)
+                select_score = final_ces + rerank_bridge_weight * br_ces + rerank_goal_weight * gl_ces
+                if hits.any():
+                    masked_score = torch.where(hits, select_score, torch.full_like(select_score, float("inf")))
+                    best_idx = int(masked_score.argmin().item())
+                else:
+                    best_idx = int(select_score.argmin().item())
+                a0_bridge_ce_val = float(br_ces[best_idx].item())
+                a0_goal_ce_val = float(gl_ces[best_idx].item())
             else:
-                best_idx = int(final_total.argmin().item())
+                if hits.any():
+                    masked_total = torch.where(hits, final_total, torch.full_like(final_total, float("inf")))
+                    best_idx = int(masked_total.argmin().item())
+                else:
+                    best_idx = int(final_total.argmin().item())
             final_goal_ce = float(final_ces[best_idx].item())
             if init_goal_ce is None:
                 init_goal_ce = final_goal_ce
@@ -423,6 +467,8 @@ def plan_token_goal_actions(
         "ce_reduction_pct": reduction,
         "goal_hit": goal_hit,
         "action_norm": action_norm,
+        "a0_bridge_ce": a0_bridge_ce_val,
+        "a0_goal_ce": a0_goal_ce_val,
     }
 
 
@@ -437,6 +483,7 @@ def plan_text_prompt_to_goal(
     plan_lr: float = 0.05,
     prior_weight: float = 0.05,
     seed: int = 42,
+    rerank_a0: bool = False,
 ) -> PlanResult:
     """
     End-to-end text goal planning:
@@ -468,6 +515,8 @@ def plan_text_prompt_to_goal(
         plan_lr=plan_lr,
         prior_weight=prior_weight,
         seed=seed,
+        prompt_ids=prompt_t,
+        rerank_a0=rerank_a0,
     )
 
     z_pred_ctx = plan["z_pred_ctx"]
