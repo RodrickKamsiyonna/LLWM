@@ -261,6 +261,7 @@ def main():
     parser.add_argument("--idm-hidden", type=int, default=-1, help="action encoder MLP hidden dim (-1 = auto)")
     parser.add_argument("--action-fixed-std", type=float, default=0.15, help="fixed Gaussian smoothing std in ActionEncoder (>0 prevents variance smuggling; <=0 uses learned logstd)")
     parser.add_argument("--action-dropout", type=float, default=0.25, help="sequence-level action dropout (a_t -> 0) during training to learn a fluent a=0 prior")
+    parser.add_argument("--zero-mse-weight", type=float, default=0.0, help="detached MSE anchor weight on action-dropped a=0 sequences (0 disables)")
     parser.add_argument("--rollout-weight", type=float, default=0.5, help="weight on 2-step autoregressive latent rollout loss (0 disables)")
     parser.add_argument("--rollout-batch-frac", type=float, default=0.25, help="fraction of micro-batch used for 2-step rollout loss")
     parser.add_argument("--stop-grad-mse", action="store_true", help="ablation: apply stop-gradient to z_next in MSE target")
@@ -397,6 +398,7 @@ def main():
             idm_hidden=idm_hidden,
             action_fixed_std=args.action_fixed_std,
             action_dropout=args.action_dropout,
+            zero_mse_weight=args.zero_mse_weight,
             rollout_weight=args.rollout_weight,
             rollout_batch_frac=args.rollout_batch_frac,
             stop_grad_mse=args.stop_grad_mse,
@@ -764,10 +766,12 @@ def main():
         if step % args.log_every == 0 or step == num_iterations - 1:
             tok_per_sec = int(total_batch_size / max(dt, 1e-6))
             mfu = 100.0 * (flops_per_token * total_batch_size / max(dt, 1e-6)) / (gpu_peak_flops * ddp_world_size)
+            z_mse_str = f"z_mse={accum_metrics['zero_mse']:.4f} | " if args.zero_mse_weight > 0.0 else ""
             print0(
                 f"step {step:05d}/{num_iterations:05d} | "
                 f"tot={accum_metrics['total_loss']:.4f} | "
                 f"mse={accum_metrics['pred_mse']:.4f} | "
+                f"{z_mse_str}"
                 f"r_mse={accum_metrics['rollout_mse']:.4f} | "
                 f"ce={accum_metrics['ce_loss']:.4f} | "
                 f"sigreg={accum_metrics['sigreg']:.4f} | "

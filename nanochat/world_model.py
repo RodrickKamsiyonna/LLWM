@@ -84,6 +84,9 @@ class WorldModelConfig:
     action_fixed_std: float = 0.15
     # Sequence-level action dropout (a_t -> 0) during training so Predictor learns a fluent a=0 prior
     action_dropout: float = 0.25
+    # Detached MSE anchor on action-dropped (a=0) sequences keeps z_pred(a=0) aligned to z_next
+    # without sending gradients into Encoder/SIGReg (prevents a=0 subspace drift on large models).
+    zero_mse_weight: float = 0.0
 
     # 2-step autoregressive rollout regularization (eliminates multi-step exposure bias / variance collapse)
     rollout_weight: float = 0.5
@@ -1131,8 +1134,13 @@ class LatentWorldModel(nn.Module):
 
         # 5. MSE next-latent prediction loss in fp32 ONLY on action-active sequences ([:b_act])
         #    so unpredictable a=0 sequences do not pull Encoder to warp/collapse against SIGReg.
+        #    Optional detached MSE anchor on action-dropped sequences ([b_act:]) keeps z_pred(a=0)
+        #    aligned to the z_next manifold without sending gradients into Encoder.
         z_target = z_next.detach() if cfg.stop_grad_mse else z_next
         pred_loss = F.mse_loss(z_pred[:b_act].float(), z_target[:b_act].float())
+        zero_mse = torch.zeros((), device=z.device, dtype=torch.float32)
+        if self.training and cfg.zero_mse_weight > 0.0 and b_act < B:
+            zero_mse = F.mse_loss(z_pred[b_act:].float(), z_next[b_act:].detach().float())
 
         # 6. Causal Text Decoder sits on top of the main Transformer (end-to-end CE on ALL sequences,
         #    training both sharp a!=0 reconstruction and calibrated multimodal a=0 prior)
@@ -1161,6 +1169,7 @@ class LatentWorldModel(nn.Module):
 
         total_loss = (
             (1.0 - cfg.sigreg_weight) * pred_loss
+            + cfg.zero_mse_weight * zero_mse
             + cfg.sigreg_weight * sigreg_loss
             + eff_kl_weight * kl_loss
             + cfg.ce_weight * ce_loss
@@ -1172,6 +1181,7 @@ class LatentWorldModel(nn.Module):
             metrics = {
                 "total_loss": total_loss.detach(),
                 "pred_mse": pred_loss.detach(),
+                "zero_mse": zero_mse.detach(),
                 "rollout_mse": rollout_mse.detach(),
                 "rollout_ce": rollout_ce.detach(),
                 "sigreg": sigreg_loss.detach(),
