@@ -271,6 +271,8 @@ def run_receding_horizon_plan(
     receding_rounds: int = 1,
     shrink_horizon: bool = False,
     shrink_ce_threshold: float = 0.0,
+    accept_on_hit: bool = False,
+    accept_ce_threshold: float = 0.0,
     accept_tail_on_final: bool = True,
     stop_on_goal: bool = True,
     num_restarts: int = 4,
@@ -376,8 +378,16 @@ def run_receding_horizon_plan(
         planned_ids = plan["best_pred_ids"][n_ctx_dec:].tolist()
         planned_tail_text = tokenizer.decode(strip_bos(planned_ids))
 
+        # Decide whether to immediately accept the full planned tail (fixed-H cruise + accept)
+        early_accept = (
+            (accept_on_hit and plan["goal_hit"])
+            or (accept_ce_threshold > 0.0 and plan["final_goal_ce"] <= accept_ce_threshold)
+        )
+
         # Decide how many tokens to commit on this round
         if max_rounds == 1:
+            n_commit = len(planned_ids)
+        elif early_accept:
             n_commit = len(planned_ids)
         elif is_last_round and accept_tail_on_final:
             n_commit = len(planned_ids)
@@ -413,7 +423,9 @@ def run_receding_horizon_plan(
 
         if verbose:
             phase_tag = ""
-            if adaptive_shrink:
+            if early_accept:
+                phase_tag = " | ACCEPT"
+            elif adaptive_shrink:
                 if is_last_round and H_cur < G + C:
                     phase_tag = " | TOUCHDOWN"
                 elif shrink_this_round:
@@ -422,6 +434,8 @@ def run_receding_horizon_plan(
                     phase_tag = " | HOLD"
                 else:
                     phase_tag = " | CRUISE"
+            elif accept_on_hit or accept_ce_threshold > 0.0:
+                phase_tag = " | FINAL" if is_last_round else " | CRUISE"
             print(
                 f"  [Round {log.round_idx:02d} | H={log.horizon_used:2d}{phase_tag} | {log.elapsed_ms:6.1f}ms] "
                 f"CE: {log.init_goal_ce:.3f} -> {log.final_goal_ce:.3f} ({log.ce_reduction_pct:+.1f}%) | "
@@ -435,7 +449,7 @@ def run_receding_horizon_plan(
             if stop_on_goal:
                 break
 
-        if is_last_round:
+        if early_accept or is_last_round:
             break
 
         # Build aligned shifted-action warm-start for the next round (never falling back to a=0):
@@ -490,16 +504,29 @@ def run_single_test(
     prompt_ids = tokenizer.encode(prompt, prepend=bos_id)
     goal_ids = tokenizer.encode(goal)
 
+    accept_on_hit = getattr(args, "accept_on_hit", False)
+    accept_ce_threshold = getattr(args, "accept_ce_threshold", 0.0)
+    accept_parts = []
+    if accept_on_hit:
+        accept_parts.append("hit")
+    if accept_ce_threshold > 0.0:
+        accept_parts.append(f"ce<={accept_ce_threshold}")
+    accept_str = "+".join(accept_parts)
+
     mode_desc = (
-        f"adaptive cruise-then-land MPC (H={args.horizon}, commit={args.commit_tokens}, ce<={args.shrink_ce_threshold})"
-        if args.shrink_ce_threshold > 0.0
+        f"fixed-H cruise+accept MPC (H={args.horizon}, commit={args.commit_tokens}, rounds={args.receding_rounds}, accept={accept_str})"
+        if (accept_parts and args.shrink_ce_threshold <= 0.0 and not args.shrink_horizon)
         else (
-            f"shrinking-horizon MPC (H={args.horizon}, commit={args.commit_tokens})"
-            if args.shrink_horizon
+            f"adaptive cruise-then-land MPC (H={args.horizon}, commit={args.commit_tokens}, ce<={args.shrink_ce_threshold})"
+            if args.shrink_ce_threshold > 0.0
             else (
-                f"receding-horizon MPC (H={args.horizon}, commit={args.commit_tokens}, rounds={args.receding_rounds})"
-                if args.receding_rounds > 1
-                else f"single-shot (H={args.horizon})"
+                f"shrinking-horizon MPC (H={args.horizon}, commit={args.commit_tokens})"
+                if args.shrink_horizon
+                else (
+                    f"receding-horizon MPC (H={args.horizon}, commit={args.commit_tokens}, rounds={args.receding_rounds})"
+                    if args.receding_rounds > 1
+                    else f"single-shot (H={args.horizon})"
+                )
             )
         )
     )
@@ -522,6 +549,8 @@ def run_single_test(
         receding_rounds=args.receding_rounds,
         shrink_horizon=args.shrink_horizon,
         shrink_ce_threshold=args.shrink_ce_threshold,
+        accept_on_hit=accept_on_hit,
+        accept_ce_threshold=accept_ce_threshold,
         accept_tail_on_final=not args.strict_commit,
         stop_on_goal=not args.no_stop_on_goal,
         num_restarts=args.plan_restarts,
@@ -616,6 +645,8 @@ def main():
     parser.add_argument("--receding-rounds", type=int, default=1, help="number of receding-horizon MPC rounds (1 = single-shot)")
     parser.add_argument("--shrink-horizon", action="store_true", help="shrink horizon by commit-tokens each round (closed-loop total length = H)")
     parser.add_argument("--shrink-ce-threshold", type=float, default=0.0, help="cruise-then-land MPC: keep horizon fixed until final_goal_ce <= threshold (or hit), then shrink to land (0 disables)")
+    parser.add_argument("--accept-on-hit", action="store_true", help="fixed-H cruise+accept MPC: immediately accept full planned tail and stop whenever plan_hit is True")
+    parser.add_argument("--accept-ce-threshold", type=float, default=0.0, help="fixed-H cruise+accept MPC: immediately accept full planned tail and stop when final_goal_ce <= threshold (0 disables)")
     parser.add_argument("--strict-commit", action="store_true", help="commit only --commit-tokens even on the final round instead of full planned tail")
     parser.add_argument("--no-stop-on-goal", action="store_true", help="do not stop receding loop early when goal tokens are committed")
 
